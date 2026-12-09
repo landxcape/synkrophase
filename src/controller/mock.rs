@@ -180,12 +180,17 @@ impl MediaController for MockMediaController {
     }
 
     async fn previous_track(&self) -> Result<()> {
-        let idx = self
-            .track_index
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(1).max(1))
-            })
-            .unwrap_or(1);
+        let idx = loop {
+            let cur = self.track_index.load(Ordering::Relaxed);
+            let next = cur.saturating_sub(1).max(1);
+            if self
+                .track_index
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break next;
+            }
+        };
         let mut state = self.state.write().await;
         state.position_us = 0;
         if self.live_clock || state.metadata.is_some() {
