@@ -50,55 +50,80 @@ impl WindowsMediaController {
             .map_err(|e| SynkroError::MediaControl(format!("Failed to get GSMTC manager: {e}")))
     }
 
+    fn validate_spotify_uri(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        let id = if let Some(rest) = trimmed.strip_prefix("spotify:track:") {
+            rest.split(['?', '&', '/']).next().unwrap_or("")
+        } else {
+            let rest = trimmed
+                .strip_prefix("https://open.spotify.com/track/")
+                .or_else(|| trimmed.strip_prefix("http://open.spotify.com/track/"))?;
+            rest.split(['?', '&', '/', '#']).next().unwrap_or("")
+        };
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return None;
+        }
+        Some(format!("spotify:track:{id}"))
+    }
+
     fn find_active_session(
         &self,
         manager: &GlobalSystemMediaTransportControlsSessionManager,
     ) -> Result<GlobalSystemMediaTransportControlsSession> {
-        // Try GetCurrentSession first
-        if let Ok(current) = manager.GetCurrentSession() {
+        let last_id = self.last_app_id.try_read().ok().and_then(|g| g.clone());
+
+        if let Ok(sessions) = manager.GetSessions() {
+            let mut playing_spotify = None;
+            let mut playing_session = None;
+            let mut last_session = None;
+            let mut spotify_session = None;
+            let mut any_session = None;
+
+            for session in sessions {
+                if any_session.is_none() {
+                    any_session = Some(session.clone());
+                }
+
+                let app_id = session
+                    .SourceAppUserModelId()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let is_spotify = app_id.to_lowercase().contains("spotify");
+
+                if is_spotify && spotify_session.is_none() {
+                    spotify_session = Some(session.clone());
+                }
+                if last_id.as_deref() == Some(app_id.as_str()) && last_session.is_none() {
+                    last_session = Some(session.clone());
+                }
+
+                if let Ok(info) = session.GetPlaybackInfo()
+                    && let Ok(status) = info.PlaybackStatus()
+                    && status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
+                {
+                    if is_spotify && playing_spotify.is_none() {
+                        playing_spotify = Some(session.clone());
+                    }
+                    if playing_session.is_none() {
+                        playing_session = Some(session);
+                    }
+                }
+            }
+
+            if let Some(s) = playing_spotify.or(playing_session) {
+                return Ok(s);
+            }
+            if let Some(s) = last_session.or(spotify_session) {
+                return Ok(s);
+            }
+            if let Ok(current) = manager.GetCurrentSession() {
+                return Ok(current);
+            }
+            if let Some(s) = any_session {
+                return Ok(s);
+            }
+        } else if let Ok(current) = manager.GetCurrentSession() {
             return Ok(current);
-        }
-
-        // Iterate all active sessions
-        let sessions = manager
-            .GetSessions()
-            .map_err(|e| SynkroError::MediaControl(format!("Failed to get GSMTC sessions: {e}")))?;
-
-        let mut playing_session = None;
-        let mut spotify_session = None;
-        let mut any_session = None;
-
-        for session in sessions {
-            if any_session.is_none() {
-                any_session = Some(session.clone());
-            }
-
-            let app_id = session
-                .SourceAppUserModelId()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-
-            if app_id.to_lowercase().contains("spotify") {
-                spotify_session = Some(session.clone());
-            }
-
-            if let Ok(info) = session.GetPlaybackInfo()
-                && let Ok(status) = info.PlaybackStatus()
-                && status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
-            {
-                playing_session = Some(session);
-                break;
-            }
-        }
-
-        if let Some(s) = playing_session {
-            return Ok(s);
-        }
-        if let Some(s) = spotify_session {
-            return Ok(s);
-        }
-        if let Some(s) = any_session {
-            return Ok(s);
         }
 
         Err(SynkroError::MediaControl(
@@ -162,7 +187,7 @@ impl MediaController for WindowsMediaController {
                         && last_updated_100ns > 0
                         && now_100ns >= last_updated_100ns
                     {
-                        now_100ns - last_updated_100ns
+                        ((now_100ns - last_updated_100ns) as f64 * rate as f64) as i64
                     } else {
                         0
                     };
@@ -247,34 +272,50 @@ impl MediaController for WindowsMediaController {
     }
 
     async fn load_track(&self, track: &TrackIdentity) -> Result<()> {
-        if let Some(ref uri) = track.spotify_uri {
-            let uri_clone = uri.clone();
+        if let Some(ref raw_uri) = track.spotify_uri {
+            let Some(uri_clone) = Self::validate_spotify_uri(raw_uri) else {
+                return Err(SynkroError::MediaControl(
+                    "Invalid or unsafe Spotify URI rejected".into(),
+                ));
+            };
+            let target_title = track.title.to_lowercase();
             let this = self.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
                 let start = Instant::now();
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", "start", &uri_clone])
-                    .output();
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(&uri_clone)
+                    .spawn();
 
-                // Adaptive convergence loop: poll up to 2.0s with 100ms intervals
-                // until Spotify is actively playing
                 let max_deadline = Instant::now() + std::time::Duration::from_millis(2000);
                 while Instant::now() < max_deadline {
                     std::thread::sleep(std::time::Duration::from_millis(100));
                     if let Ok(manager) = Self::get_manager()
                         && let Ok(session) = this.find_active_session(&manager)
                     {
+                        let title_matches = if target_title.is_empty() {
+                            true
+                        } else if let Ok(op) = session.TryGetMediaPropertiesAsync()
+                            && let Ok(props) = op.get()
+                            && let Ok(t) = props.Title()
+                        {
+                            let cur = t.to_string().to_lowercase();
+                            !cur.is_empty()
+                                && (cur.contains(&target_title) || target_title.contains(&cur))
+                        } else {
+                            false
+                        };
+
                         if let Ok(info) = session.GetPlaybackInfo()
                             && let Ok(status) = info.PlaybackStatus()
                             && status
                                 == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing
+                            && title_matches
                         {
                             this.record_actuation_time(start.elapsed().as_micros() as u64);
                             return Ok(());
                         }
 
-                        // If not yet playing, nudge with TryPlayAsync
-                        if let Ok(async_op) = session.TryPlayAsync() {
+                        if title_matches && let Ok(async_op) = session.TryPlayAsync() {
                             let _ = async_op.get();
                         }
                     }
@@ -297,7 +338,14 @@ impl MediaController for WindowsMediaController {
             let async_op = session
                 .TryPlayAsync()
                 .map_err(|e| SynkroError::MediaControl(format!("Failed to play: {e}")))?;
-            let _ = async_op.get();
+            let ok = async_op
+                .get()
+                .map_err(|e| SynkroError::MediaControl(format!("Play failed: {e}")))?;
+            if !ok {
+                return Err(SynkroError::MediaControl(
+                    "Player rejected play command".into(),
+                ));
+            }
             this.record_actuation_time(start.elapsed().as_micros() as u64);
             Ok(())
         })
@@ -314,7 +362,14 @@ impl MediaController for WindowsMediaController {
             let async_op = session
                 .TryPauseAsync()
                 .map_err(|e| SynkroError::MediaControl(format!("Failed to pause: {e}")))?;
-            let _ = async_op.get();
+            let ok = async_op
+                .get()
+                .map_err(|e| SynkroError::MediaControl(format!("Pause failed: {e}")))?;
+            if !ok {
+                return Err(SynkroError::MediaControl(
+                    "Player rejected pause command".into(),
+                ));
+            }
             this.record_actuation_time(start.elapsed().as_micros() as u64);
             Ok(())
         })
@@ -330,12 +385,19 @@ impl MediaController for WindowsMediaController {
             let session = this.find_active_session(&manager)?;
 
             // TryChangePlaybackPositionAsync takes requestedplaybackposition as i64 (in 100ns units)
-            let pos_100ns = position_us * 10;
+            let pos_100ns = position_us.max(0) * 10;
 
             let async_op = session
                 .TryChangePlaybackPositionAsync(pos_100ns)
                 .map_err(|e| SynkroError::MediaControl(format!("Failed to seek: {e}")))?;
-            let _ = async_op.get();
+            let ok = async_op
+                .get()
+                .map_err(|e| SynkroError::MediaControl(format!("Seek failed: {e}")))?;
+            if !ok {
+                return Err(SynkroError::MediaControl(
+                    "Player rejected seek command".into(),
+                ));
+            }
             this.record_actuation_time(start.elapsed().as_micros() as u64);
             Ok(())
         })
@@ -357,7 +419,14 @@ impl MediaController for WindowsMediaController {
             let async_op = session
                 .TrySkipNextAsync()
                 .map_err(|e| SynkroError::MediaControl(format!("Failed to skip next: {e}")))?;
-            let _ = async_op.get();
+            let ok = async_op
+                .get()
+                .map_err(|e| SynkroError::MediaControl(format!("Skip next failed: {e}")))?;
+            if !ok {
+                return Err(SynkroError::MediaControl(
+                    "Player rejected next_track command".into(),
+                ));
+            }
             this.record_actuation_time(start.elapsed().as_micros() as u64);
             Ok(())
         })
@@ -374,7 +443,14 @@ impl MediaController for WindowsMediaController {
             let async_op = session
                 .TrySkipPreviousAsync()
                 .map_err(|e| SynkroError::MediaControl(format!("Failed to skip previous: {e}")))?;
-            let _ = async_op.get();
+            let ok = async_op
+                .get()
+                .map_err(|e| SynkroError::MediaControl(format!("Skip previous failed: {e}")))?;
+            if !ok {
+                return Err(SynkroError::MediaControl(
+                    "Player rejected previous_track command".into(),
+                ));
+            }
             this.record_actuation_time(start.elapsed().as_micros() as u64);
             Ok(())
         })
@@ -383,11 +459,15 @@ impl MediaController for WindowsMediaController {
     }
 
     async fn get_volume(&self) -> Result<u8> {
-        Ok(100)
+        Err(SynkroError::MediaControl(
+            "Volume control is not supported via Windows GSMTC".into(),
+        ))
     }
 
     async fn set_volume(&self, _volume: u8) -> Result<()> {
-        Ok(())
+        Err(SynkroError::MediaControl(
+            "Volume control is not supported via Windows GSMTC".into(),
+        ))
     }
 
     fn estimated_actuation_delay_us(&self) -> u64 {

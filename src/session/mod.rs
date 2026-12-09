@@ -1,5 +1,5 @@
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,30 @@ pub struct ExpectedPlayerState {
     pub is_playing: Option<bool>,
     pub position_us: Option<i64>,
     pub set_at: Instant,
+    playing_set_at: Option<Instant>,
+    position_set_at: Option<Instant>,
     pub timeout: Duration,
+}
+
+impl ExpectedPlayerState {
+    fn expire_stale_slots(&mut self) {
+        if let Some(t) = self.playing_set_at
+            && t.elapsed() > self.timeout
+        {
+            self.is_playing = None;
+            self.playing_set_at = None;
+        }
+        if let Some(t) = self.position_set_at
+            && t.elapsed() > self.timeout
+        {
+            self.position_us = None;
+            self.position_set_at = None;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.is_playing.is_none() && self.position_us.is_none()
+    }
 }
 
 pub struct SessionState {
@@ -36,6 +59,8 @@ pub struct SessionState {
     self_id: Uuid,
     self_name: String,
     self_role: RwLock<Role>,
+    self_session_addr: RwLock<Option<SocketAddr>>,
+    self_clock_port: AtomicU16,
     leader_id: RwLock<Uuid>,
     is_join_confirmed: AtomicBool,
     expected_player_state: Mutex<Option<ExpectedPlayerState>>,
@@ -61,6 +86,8 @@ impl SessionState {
             self_id,
             self_name,
             self_role: RwLock::new(Role::Leader),
+            self_session_addr: RwLock::new(None),
+            self_clock_port: AtomicU16::new(crate::cli::args::DEFAULT_CLOCK_PORT),
             leader_id: RwLock::new(self_id),
             is_join_confirmed: AtomicBool::new(true),
             expected_player_state: Mutex::new(None),
@@ -86,6 +113,8 @@ impl SessionState {
             self_id,
             self_name,
             self_role: RwLock::new(Role::Listener),
+            self_session_addr: RwLock::new(None),
+            self_clock_port: AtomicU16::new(crate::cli::args::DEFAULT_CLOCK_PORT),
             leader_id: RwLock::new(leader_id),
             is_join_confirmed: AtomicBool::new(false),
             expected_player_state: Mutex::new(None),
@@ -100,7 +129,8 @@ impl SessionState {
             let addr = if peer.device_id == leader_id {
                 leader_addr
             } else {
-                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+                peer.session_addr
+                    .unwrap_or_else(|| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
             };
             session.peers.upsert(peer, addr);
         }
@@ -108,20 +138,58 @@ impl SessionState {
         session
     }
 
+    pub fn set_local_endpoints(&self, session_addr: Option<SocketAddr>, clock_port: u16) {
+        if let Some(addr) = session_addr {
+            *self.self_session_addr.write().unwrap() = Some(addr);
+        }
+        if clock_port != 0 {
+            self.self_clock_port.store(clock_port, Ordering::Release);
+        }
+    }
+
+    pub fn self_clock_port(&self) -> u16 {
+        self.self_clock_port.load(Ordering::Acquire)
+    }
+
+    pub fn leader_clock_port(&self) -> u16 {
+        let leader = self.leader_id();
+        self.peers
+            .get_clock_port(&leader)
+            .filter(|&p| p != 0)
+            .unwrap_or(crate::cli::args::DEFAULT_CLOCK_PORT)
+    }
+
     pub fn expect_playback_state(&self, is_playing: Option<bool>, position_us: Option<i64>) {
+        let now = Instant::now();
         let mut guard = self.expected_player_state.lock().unwrap();
-        *guard = Some(ExpectedPlayerState {
-            is_playing,
-            position_us,
-            set_at: Instant::now(),
+        let state = guard.get_or_insert_with(|| ExpectedPlayerState {
+            is_playing: None,
+            position_us: None,
+            set_at: now,
+            playing_set_at: None,
+            position_set_at: None,
             timeout: Duration::from_millis(2500),
         });
+        state.expire_stale_slots();
+        if let Some(playing) = is_playing {
+            state.is_playing = Some(playing);
+            state.playing_set_at = Some(now);
+        }
+        if let Some(pos) = position_us {
+            state.position_us = Some(pos);
+            state.position_set_at = Some(now);
+        }
+        state.set_at = now;
+        if state.is_empty() {
+            *guard = None;
+        }
     }
 
     pub fn check_and_consume_expected(&self, is_playing: bool, position_us: i64) -> bool {
         let mut guard = self.expected_player_state.lock().unwrap();
-        if let Some(expected) = guard.as_ref() {
-            if expected.set_at.elapsed() > expected.timeout {
+        if let Some(expected) = guard.as_mut() {
+            expected.expire_stale_slots();
+            if expected.is_empty() {
                 *guard = None;
                 return false;
             }
@@ -147,7 +215,8 @@ impl SessionState {
     pub fn check_and_consume_expected_play_pause(&self, is_playing: bool) -> bool {
         let mut guard = self.expected_player_state.lock().unwrap();
         if let Some(expected) = guard.as_mut() {
-            if expected.set_at.elapsed() > expected.timeout {
+            expected.expire_stale_slots();
+            if expected.is_empty() {
                 *guard = None;
                 return false;
             }
@@ -156,7 +225,8 @@ impl SessionState {
                 && exp_playing == is_playing
             {
                 expected.is_playing = None;
-                if expected.position_us.is_none() {
+                expected.playing_set_at = None;
+                if expected.is_empty() {
                     *guard = None;
                 }
                 return true;
@@ -168,7 +238,8 @@ impl SessionState {
     pub fn check_and_consume_expected_seek(&self, position_us: i64) -> bool {
         let mut guard = self.expected_player_state.lock().unwrap();
         if let Some(expected) = guard.as_mut() {
-            if expected.set_at.elapsed() > expected.timeout {
+            expected.expire_stale_slots();
+            if expected.is_empty() {
                 *guard = None;
                 return false;
             }
@@ -177,7 +248,8 @@ impl SessionState {
                 && (exp_pos - position_us).abs() < 1_500_000
             {
                 expected.position_us = None;
-                if expected.is_playing.is_none() {
+                expected.position_set_at = None;
+                if expected.is_empty() {
                     *guard = None;
                 }
                 return true;
@@ -235,6 +307,22 @@ impl SessionState {
         self.set_role(Role::Moderator);
         self.set_leader_id(new_leader_id);
         self.peers.set_role(&self.self_id, Role::Moderator);
+        self.peers.set_role(&new_leader_id, Role::Leader);
+        self.reset_anchor_watermark();
+    }
+
+    /// Updates leader tracking after an election or transfer without elevating existing Listeners
+    /// to Moderator. Only demotes the local node to Moderator if it previously held Leader.
+    pub fn recognize_leader(&self, new_leader_id: Uuid) {
+        let prev_leader_id = self.leader_id();
+        if prev_leader_id != new_leader_id && prev_leader_id != self.self_id {
+            self.peers.set_role(&prev_leader_id, Role::Moderator);
+        }
+        if self.role() == Role::Leader && new_leader_id != self.self_id {
+            self.set_role(Role::Moderator);
+            self.peers.set_role(&self.self_id, Role::Moderator);
+        }
+        self.set_leader_id(new_leader_id);
         self.peers.set_role(&new_leader_id, Role::Leader);
         self.reset_anchor_watermark();
     }
@@ -322,6 +410,8 @@ impl SessionState {
             clock_offset_us: self.clock_offset(),
             last_seen: 0,
             role: self.role(),
+            session_addr: *self.self_session_addr.read().unwrap(),
+            clock_port: self.self_clock_port(),
         }
     }
 
@@ -362,11 +452,19 @@ impl SessionState {
         self.peers.upsert(peer, addr);
     }
 
+    pub fn record_peer_heartbeat_non_authoritative(&self, peer: PeerInfo, addr: SocketAddr) {
+        self.peers.upsert_heartbeat(peer, addr);
+    }
+
+    pub fn touch_peer(&self, id: &Uuid, addr: SocketAddr) {
+        self.peers.touch_peer_addr(id, addr);
+    }
+
     pub fn record_peer_seen(&self, peer: PeerInfo) {
-        self.peers.upsert(
-            peer,
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
-        );
+        let addr = peer
+            .session_addr
+            .unwrap_or_else(|| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)));
+        self.peers.upsert(peer, addr);
     }
 
     pub fn remove_peer(&self, id: &Uuid) {
@@ -407,12 +505,16 @@ impl SessionState {
         queue: QueueState,
         assigned_role: Role,
     ) {
+        let prev_leader_id = self.leader_id();
         self.set_leader_id(leader_id);
         self.set_role(assigned_role);
         self.mark_join_confirmed();
-        for peer in peer_list {
+        let mut incoming_ids = Vec::with_capacity(peer_list.len());
+        for mut peer in peer_list {
+            incoming_ids.push(peer.device_id);
             if peer.device_id != self.self_id {
                 if peer.device_id == leader_id {
+                    peer.session_addr = Some(leader_addr);
                     self.peers.upsert(peer, leader_addr);
                 } else {
                     self.record_peer_seen(peer);
@@ -420,6 +522,9 @@ impl SessionState {
             }
         }
         self.peers.remove(&Uuid::nil());
+        if prev_leader_id != leader_id && !incoming_ids.contains(&prev_leader_id) {
+            self.peers.remove(&prev_leader_id);
+        }
         self.force_queue_state(queue);
     }
 
@@ -554,5 +659,87 @@ mod tests {
         session.expect_playback_state(None, Some(60_000_000));
         assert!(session.check_and_consume_expected_seek(60_500_000));
         assert!(!session.check_and_consume_expected_seek(60_500_000));
+    }
+
+    #[test]
+    fn test_expected_player_state_multi_slot_independent() {
+        let session = SessionState::new_leader("ROOM1".into(), Uuid::new_v4(), "Host".into());
+
+        // Setting both play and seek arms independent per-dimension slots
+        session.expect_playback_state(Some(true), Some(30_000_000));
+        // Updating only position must NOT clobber the unconsumed play expectation
+        session.expect_playback_state(None, Some(35_000_000));
+
+        assert!(session.check_and_consume_expected_play_pause(true));
+        assert!(!session.check_and_consume_expected_play_pause(true));
+        // Seek slot remains intact and holds the updated 35s target
+        assert!(session.check_and_consume_expected_seek(35_200_000));
+        assert!(!session.check_and_consume_expected_seek(35_200_000));
+    }
+
+    #[test]
+    fn test_recognize_leader_preserves_listeners() {
+        let old_leader = Uuid::new_v4();
+        let new_leader = Uuid::new_v4();
+        let listener_id = Uuid::new_v4();
+        let self_id = Uuid::new_v4();
+
+        let old_addr: SocketAddr = "127.0.0.1:5001".parse().unwrap();
+        let new_addr: SocketAddr = "127.0.0.1:5002".parse().unwrap();
+        let listener_addr: SocketAddr = "127.0.0.1:5003".parse().unwrap();
+
+        let session = SessionState::from_join(
+            "ROOM1".into(),
+            self_id,
+            "Self".into(),
+            old_leader,
+            old_addr,
+            vec![
+                PeerInfo {
+                    device_id: old_leader,
+                    name: "OldLeader".into(),
+                    clock_offset_us: 0,
+                    last_seen: 0,
+                    role: Role::Leader,
+                    session_addr: Some(old_addr),
+                    clock_port: 5870,
+                },
+                PeerInfo {
+                    device_id: new_leader,
+                    name: "NewLeader".into(),
+                    clock_offset_us: 0,
+                    last_seen: 0,
+                    role: Role::Moderator,
+                    session_addr: Some(new_addr),
+                    clock_port: 5970,
+                },
+                PeerInfo {
+                    device_id: listener_id,
+                    name: "Listener".into(),
+                    clock_offset_us: 0,
+                    last_seen: 0,
+                    role: Role::Listener,
+                    session_addr: Some(listener_addr),
+                    clock_port: 5870,
+                },
+            ],
+            QueueState::default(),
+        );
+        session.set_role(Role::Moderator);
+
+        session.recognize_leader(new_leader);
+
+        assert_eq!(session.leader_id(), new_leader);
+        assert_eq!(session.leader_socket_addr(), Some(new_addr));
+        assert_eq!(session.leader_clock_port(), 5970);
+
+        let peers = session.peer_infos();
+        let old_entry = peers.iter().find(|p| p.device_id == old_leader).unwrap();
+        let new_entry = peers.iter().find(|p| p.device_id == new_leader).unwrap();
+        let listener_entry = peers.iter().find(|p| p.device_id == listener_id).unwrap();
+
+        assert_eq!(new_entry.role, Role::Leader);
+        assert_eq!(old_entry.role, Role::Moderator);
+        assert_eq!(listener_entry.role, Role::Listener);
     }
 }

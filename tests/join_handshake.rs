@@ -127,3 +127,65 @@ async fn test_join_handshake_timeout_when_host_unresponsive() {
         "Unconfirmed joiner must not become leader"
     );
 }
+
+#[tokio::test]
+async fn test_join_handshake_case_insensitive_room_code() {
+    let host_id = Uuid::new_v4();
+    let host_session = Arc::new(SessionState::new_leader(
+        "ROOMX".into(),
+        host_id,
+        "HostDevice".into(),
+    ));
+
+    let host_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let host_addr: SocketAddr = host_socket.local_addr().unwrap();
+
+    let host_controller = Arc::new(MockMediaController::new());
+    let host_runtime = SessionMessageRuntime::new(Arc::clone(&host_session), "HostDevice".into())
+        .with_controller(host_controller);
+
+    let host_task = tokio::spawn({
+        let sock = Arc::clone(&host_socket);
+        async move { host_runtime.run_receive_loop(sock).await }
+    });
+
+    let follower_id = Uuid::new_v4();
+    let follower_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let follower_session = Arc::new(SessionState::from_join(
+        "roomx".into(),
+        follower_id,
+        "FollowerLower".into(),
+        host_id,
+        host_addr,
+        vec![],
+        QueueState::default(),
+    ));
+    let follower_runtime =
+        SessionMessageRuntime::new(Arc::clone(&follower_session), "FollowerLower".into())
+            .with_controller(Arc::new(MockMediaController::new()));
+    let follower_task = tokio::spawn({
+        let sock = Arc::clone(&follower_socket);
+        async move { follower_runtime.run_receive_loop(sock).await }
+    });
+
+    let res = perform_join_handshake(
+        &follower_socket,
+        follower_id,
+        host_addr,
+        "roomx".into(),
+        "FollowerLower".into(),
+        &follower_session,
+        5,
+        Duration::from_millis(100),
+    )
+    .await;
+
+    host_task.abort();
+    follower_task.abort();
+    assert!(
+        res.is_ok(),
+        "Case-insensitive room code handshake should succeed: {:?}",
+        res
+    );
+    assert!(follower_session.is_join_confirmed());
+}

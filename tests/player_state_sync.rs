@@ -40,6 +40,8 @@ async fn test_leader_native_player_pause_broadcasts_intent_and_anchor() {
             clock_offset_us: 0,
             last_seen: 0,
             role: Role::Moderator,
+            session_addr: Some(follower_addr),
+            clock_port: 5870,
         },
         follower_addr,
     );
@@ -133,6 +135,8 @@ async fn test_leader_native_player_resume_broadcasts_play_intent() {
             clock_offset_us: 0,
             last_seen: 0,
             role: Role::Moderator,
+            session_addr: Some(follower_addr),
+            clock_port: 5870,
         },
         follower_addr,
     );
@@ -223,6 +227,8 @@ async fn test_leader_native_player_scrub_broadcasts_seek_intent() {
             clock_offset_us: 0,
             last_seen: 0,
             role: Role::Moderator,
+            session_addr: Some(follower_addr),
+            clock_port: 5870,
         },
         follower_addr,
     );
@@ -317,6 +323,8 @@ async fn test_moderator_zero_touch_pause_proposes_intent_to_leader() {
             clock_offset_us: 0,
             last_seen: 0,
             role: Role::Moderator,
+            session_addr: Some(follower_addr),
+            clock_port: 5870,
         },
         follower_addr,
     );
@@ -334,6 +342,8 @@ async fn test_moderator_zero_touch_pause_proposes_intent_to_leader() {
                 clock_offset_us: 0,
                 last_seen: 0,
                 role: Role::Leader,
+                session_addr: Some(host_addr),
+                clock_port: 5870,
             },
             PeerInfo {
                 device_id: follower_id,
@@ -341,6 +351,8 @@ async fn test_moderator_zero_touch_pause_proposes_intent_to_leader() {
                 clock_offset_us: 0,
                 last_seen: 0,
                 role: Role::Moderator,
+                session_addr: Some(follower_addr),
+                clock_port: 5870,
             },
         ],
         Default::default(),
@@ -447,6 +459,8 @@ async fn test_zero_touch_monitor_suppresses_expected_playback_command() {
             clock_offset_us: 0,
             last_seen: 0,
             role: Role::Moderator,
+            session_addr: Some(follower_addr),
+            clock_port: 5870,
         },
         follower_addr,
     );
@@ -464,6 +478,8 @@ async fn test_zero_touch_monitor_suppresses_expected_playback_command() {
                 clock_offset_us: 0,
                 last_seen: 0,
                 role: Role::Leader,
+                session_addr: Some(host_addr),
+                clock_port: 5870,
             },
             PeerInfo {
                 device_id: follower_id,
@@ -471,6 +487,8 @@ async fn test_zero_touch_monitor_suppresses_expected_playback_command() {
                 clock_offset_us: 0,
                 last_seen: 0,
                 role: Role::Moderator,
+                session_addr: Some(follower_addr),
+                clock_port: 5870,
             },
         ],
         synkrophase::protocol::messages::QueueState::default(),
@@ -591,6 +609,8 @@ async fn test_zero_touch_monitor_suppresses_resume_echo_at_arbitrary_position() 
             clock_offset_us: 0,
             last_seen: 0,
             role: Role::Moderator,
+            session_addr: Some(follower_addr),
+            clock_port: 5870,
         },
         follower_addr,
     );
@@ -699,6 +719,8 @@ async fn test_listener_intent_rejected_by_leader() {
             clock_offset_us: 0,
             last_seen: 0,
             role: Role::Listener,
+            session_addr: Some(listener_addr),
+            clock_port: 5870,
         },
         listener_addr,
     );
@@ -873,5 +895,358 @@ async fn test_join_accepted_synchronizes_follower_initial_playback() {
         follower_state.position_us >= 25_000_000,
         "Follower position should have synchronized to leader timeline (>= 25s), got {}",
         follower_state.position_us
+    );
+}
+
+#[tokio::test]
+async fn test_track_transition_does_not_emit_scrub_or_moderator_next_track() {
+    use synkrophase::protocol::messages::TrackIdentity;
+
+    // 1. Leader broadcaster on natural track transition emits TrackTransition and NOT Seek
+    let host_id = Uuid::new_v4();
+    let host_session = Arc::new(SessionState::new_leader(
+        "ROOM1".into(),
+        host_id,
+        "Host".into(),
+    ));
+    let host_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let follower_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let follower_addr = follower_socket.local_addr().unwrap();
+    let follower_id = Uuid::new_v4();
+
+    host_session.record_peer_heartbeat(
+        PeerInfo {
+            device_id: follower_id,
+            name: "Follower".into(),
+            clock_offset_us: 0,
+            last_seen: 0,
+            role: Role::Moderator,
+            session_addr: Some(follower_addr),
+            clock_port: 5870,
+        },
+        follower_addr,
+    );
+
+    let host_clock = Arc::new(ClockSync::new(
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        SyncConfig::default(),
+        host_id,
+    ));
+    let host_controller = Arc::new(MockMediaController::new());
+    host_controller
+        .load_track(&TrackIdentity {
+            title: "Track One".into(),
+            artist: Some("Artist A".into()),
+            album: None,
+            spotify_uri: Some("spotify:track:one".into()),
+            apple_music_id: None,
+            duration_us: Some(180_000_000),
+        })
+        .await
+        .unwrap();
+    host_controller.seek_to(120_000_000).await.unwrap();
+    host_controller.play().await.unwrap();
+
+    let host_playback = Arc::new(MediaControllerPlaybackAdapter::new(host_controller.clone()));
+    let broadcaster = Arc::new(
+        LeaderAnchorBroadcaster::new(
+            host_session.clone(),
+            host_clock,
+            host_playback,
+            SyncConfig::default(),
+        )
+        .with_controller(host_controller.clone()),
+    );
+    let b = broadcaster.clone();
+    let hs = host_socket.clone();
+    let b_task = tokio::spawn(async move {
+        let _ = b.run_broadcast_loop(hs, host_id).await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Track changes and position resets from 120s -> 0s
+    host_controller
+        .load_track(&TrackIdentity {
+            title: "Track Two".into(),
+            artist: Some("Artist B".into()),
+            album: None,
+            spotify_uri: Some("spotify:track:two".into()),
+            apple_music_id: None,
+            duration_us: Some(200_000_000),
+        })
+        .await
+        .unwrap();
+    host_controller.seek_to(0).await.unwrap();
+
+    let mut saw_transition = false;
+    let mut saw_seek = false;
+    let mut buf = [0u8; 4096];
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_millis(800) {
+        if let Ok(Ok((len, _))) = tokio::time::timeout(
+            Duration::from_millis(200),
+            follower_socket.recv_from(&mut buf),
+        )
+        .await
+            && let Ok(Envelope { payload, .. }) = deserialize(&buf[..len])
+        {
+            match payload {
+                Message::TrackTransition { .. } => saw_transition = true,
+                Message::Intent(intent) if matches!(intent.action, PlaybackAction::Seek { .. }) => {
+                    saw_seek = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    b_task.abort();
+    assert!(saw_transition, "Leader should emit TrackTransition");
+    assert!(
+        !saw_seek,
+        "Leader track transition must not also emit a Seek intent"
+    );
+
+    // 2. Moderator zero-touch monitor must NOT emit NextTrack or Seek when its local track changes
+    let mod_id = Uuid::new_v4();
+    let mod_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let mod_addr = mod_socket.local_addr().unwrap();
+    let leader_rx_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let leader_addr = leader_rx_socket.local_addr().unwrap();
+
+    let mod_session = Arc::new(SessionState::from_join(
+        "ROOM1".into(),
+        mod_id,
+        "Mod".into(),
+        host_id,
+        leader_addr,
+        vec![
+            PeerInfo {
+                device_id: host_id,
+                name: "Host".into(),
+                clock_offset_us: 0,
+                last_seen: 0,
+                role: Role::Leader,
+                session_addr: Some(leader_addr),
+                clock_port: 5870,
+            },
+            PeerInfo {
+                device_id: mod_id,
+                name: "Mod".into(),
+                clock_offset_us: 0,
+                last_seen: 0,
+                role: Role::Moderator,
+                session_addr: Some(mod_addr),
+                clock_port: 5870,
+            },
+        ],
+        Default::default(),
+    ));
+    mod_session.set_role(Role::Moderator);
+
+    let mod_controller = Arc::new(MockMediaController::new());
+    mod_controller
+        .load_track(&TrackIdentity {
+            title: "Song A".into(),
+            artist: None,
+            album: None,
+            spotify_uri: None,
+            apple_music_id: None,
+            duration_us: Some(150_000_000),
+        })
+        .await
+        .unwrap();
+    mod_controller.seek_to(100_000_000).await.unwrap();
+    mod_controller.play().await.unwrap();
+
+    let mod_clock = Arc::new(ClockSync::new(
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        SyncConfig::default(),
+        mod_id,
+    ));
+    let mod_sched = Arc::new(synkrophase::sync::scheduler::IntentScheduler::with_session(
+        mod_clock.clone(),
+        mod_controller.clone(),
+        mod_session.clone(),
+    ));
+    let (ev_tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let (mod_engine, mut mod_cmd_rx) = synkrophase::session::SynkroEngine::new(
+        mod_session,
+        mod_controller.clone(),
+        mod_socket,
+        Some(leader_addr),
+        mod_clock,
+        mod_sched,
+        ev_tx,
+        vec![],
+    );
+    let mod_engine = Arc::new(mod_engine);
+    let me = mod_engine.clone();
+    let cmd_task = tokio::spawn(async move {
+        while let Some(cmd) = mod_cmd_rx.recv().await {
+            let _ = me.execute_command(cmd).await;
+        }
+    });
+    let monitor = synkrophase::daemon::FollowerZeroTouchMonitor::new(mod_engine);
+    let m_task = tokio::spawn(async move {
+        let _ = monitor.run_monitor_loop().await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Track switches and position jumps back to 0s
+    mod_controller
+        .load_track(&TrackIdentity {
+            title: "Song B".into(),
+            artist: None,
+            album: None,
+            spotify_uri: None,
+            apple_music_id: None,
+            duration_us: Some(160_000_000),
+        })
+        .await
+        .unwrap();
+    mod_controller.seek_to(0).await.unwrap();
+
+    let mut mod_emitted_skip_or_seek = false;
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_millis(700) {
+        if let Ok(Ok((len, _))) = tokio::time::timeout(
+            Duration::from_millis(200),
+            leader_rx_socket.recv_from(&mut buf),
+        )
+        .await
+            && let Ok(Envelope { payload, .. }) = deserialize(&buf[..len])
+        {
+            match payload {
+                Message::TrackTransition { .. } => {
+                    mod_emitted_skip_or_seek = true;
+                    break;
+                }
+                Message::Intent(intent)
+                    if matches!(
+                        intent.action,
+                        PlaybackAction::NextTrack | PlaybackAction::Seek { .. }
+                    ) =>
+                {
+                    mod_emitted_skip_or_seek = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    m_task.abort();
+    cmd_task.abort();
+    assert!(
+        !mod_emitted_skip_or_seek,
+        "Moderator zero-touch monitor must not emit NextTrack/Seek on track change"
+    );
+}
+
+#[tokio::test]
+async fn test_demoted_leader_stops_broadcasting() {
+    let host_id = Uuid::new_v4();
+    let host_session = Arc::new(SessionState::new_leader(
+        "ROOM1".into(),
+        host_id,
+        "Host".into(),
+    ));
+    let host_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let peer_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let peer_addr = peer_socket.local_addr().unwrap();
+    let peer_id = Uuid::new_v4();
+
+    host_session.record_peer_heartbeat(
+        PeerInfo {
+            device_id: peer_id,
+            name: "Peer".into(),
+            clock_offset_us: 0,
+            last_seen: 0,
+            role: Role::Moderator,
+            session_addr: Some(peer_addr),
+            clock_port: 5870,
+        },
+        peer_addr,
+    );
+
+    let host_clock = Arc::new(ClockSync::new(
+        UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        SyncConfig::default(),
+        host_id,
+    ));
+    let host_controller = Arc::new(MockMediaController::new());
+    host_controller.play().await.unwrap();
+    let host_playback = Arc::new(MediaControllerPlaybackAdapter::new(host_controller.clone()));
+    let broadcaster = Arc::new(
+        LeaderAnchorBroadcaster::new(
+            host_session.clone(),
+            host_clock,
+            host_playback,
+            SyncConfig::default(),
+        )
+        .with_controller(host_controller.clone()),
+    );
+
+    let b = broadcaster.clone();
+    let hs = host_socket.clone();
+    let b_task = tokio::spawn(async move {
+        let _ = b.run_broadcast_loop(hs, host_id).await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    host_controller.pause().await.unwrap();
+
+    // Wait for initial Intent / SyncAnchor while host is Leader
+    let mut buf = [0u8; 4096];
+    let mut received_while_leader = false;
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        if let Ok(Ok((len, _))) =
+            tokio::time::timeout(Duration::from_millis(300), peer_socket.recv_from(&mut buf)).await
+            && let Ok(Envelope {
+                payload: Message::SyncAnchor(_) | Message::Intent(_),
+                ..
+            }) = deserialize(&buf[..len])
+        {
+            received_while_leader = true;
+            break;
+        }
+    }
+    assert!(
+        received_while_leader,
+        "Host must broadcast SyncAnchor/Intent while Leader"
+    );
+
+    // Demote host to Moderator via failover recognition
+    host_session.recognize_leader(peer_id);
+    assert!(!host_session.is_leader());
+
+    // Drain any in-flight packets queued before demotion
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    while peer_socket.try_recv_from(&mut buf).is_ok() {}
+
+    // Mutate playback while demoted; demoted leader must remain silent
+    host_controller.play().await.unwrap();
+    host_controller.seek_to(15_000_000).await.unwrap();
+
+    let mut received_after_demotion = false;
+    let post_start = std::time::Instant::now();
+    while post_start.elapsed() < Duration::from_millis(450) {
+        if let Ok(Ok((len, _))) =
+            tokio::time::timeout(Duration::from_millis(150), peer_socket.recv_from(&mut buf)).await
+            && let Ok(Envelope {
+                payload: Message::SyncAnchor(_) | Message::Intent(_),
+                ..
+            }) = deserialize(&buf[..len])
+        {
+            received_after_demotion = true;
+            break;
+        }
+    }
+    b_task.abort();
+    assert!(
+        !received_after_demotion,
+        "Demoted leader must cease broadcasting anchors and intents"
     );
 }

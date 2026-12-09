@@ -229,6 +229,8 @@ mod unix_tests {
             clock_offset_us: 100,
             last_seen: 12345,
             role: Role::Moderator,
+            session_addr: None,
+            clock_port: 5870,
         };
         harness
             .server
@@ -483,5 +485,174 @@ mod unix_tests {
         let resp: IpcResponse = serde_json::from_str(&resp_line).unwrap();
         assert_eq!(resp.id, Some(3));
         assert!(resp.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_daemon_ipc_status_includes_self_in_peers() {
+        let harness = spawn_test_server().await;
+        let stream = UnixStream::connect(&harness.paths.socket_path)
+            .await
+            .unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+
+        let req = IpcRequest {
+            id: Some(1),
+            method: "status".to_string(),
+            params: serde_json::Value::Null,
+        };
+        let mut line = serde_json::to_string(&req).unwrap();
+        line.push('\n');
+        writer.write_all(line.as_bytes()).await.unwrap();
+
+        let resp_line = timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .expect("timeout")
+            .unwrap()
+            .unwrap();
+        let resp: IpcResponse = serde_json::from_str(&resp_line).unwrap();
+        let snapshot: DaemonStatusSnapshot = serde_json::from_value(resp.result.unwrap()).unwrap();
+        assert!(
+            snapshot
+                .peers
+                .iter()
+                .any(|p| p.device_id == snapshot.self_id),
+            "Status snapshot peers should include self"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_daemon_ipc_assign_role_leader_and_name_prefix_lookup() {
+        let harness = spawn_test_server().await;
+        let peer_id = Uuid::new_v4();
+        let peer_addr: std::net::SocketAddr = "127.0.0.1:6120".parse().unwrap();
+        harness.engine.session().record_peer_heartbeat(
+            PeerInfo {
+                device_id: peer_id,
+                name: "Speaker-Room".into(),
+                clock_offset_us: 0,
+                last_seen: 0,
+                role: Role::Moderator,
+                session_addr: Some(peer_addr),
+                clock_port: 5870,
+            },
+            peer_addr,
+        );
+
+        let stream = UnixStream::connect(&harness.paths.socket_path)
+            .await
+            .unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+
+        // Assign Moderator via name prefix
+        let prefix = peer_id.to_string()[..8].to_string();
+        let req1 = IpcRequest {
+            id: Some(1),
+            method: "assign_role".to_string(),
+            params: serde_json::json!({ "target": prefix, "role": "Listener" }),
+        };
+        let mut l1 = serde_json::to_string(&req1).unwrap();
+        l1.push('\n');
+        writer.write_all(l1.as_bytes()).await.unwrap();
+        let r1: IpcResponse = serde_json::from_str(
+            &timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            r1.error.is_none(),
+            "UUID prefix assign_role failed: {:?}",
+            r1.error
+        );
+
+        // Assign Leader via peer name match
+        let req2 = IpcRequest {
+            id: Some(2),
+            method: "assign_role".to_string(),
+            params: serde_json::json!({ "target": "Speaker", "role": "Leader" }),
+        };
+        let mut l2 = serde_json::to_string(&req2).unwrap();
+        l2.push('\n');
+        writer.write_all(l2.as_bytes()).await.unwrap();
+        let r2: IpcResponse = serde_json::from_str(
+            &timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            r2.error.is_none(),
+            "Name prefix Leader assign_role failed: {:?}",
+            r2.error
+        );
+    }
+
+    #[tokio::test]
+    async fn test_daemon_ipc_invite_and_shutdown() {
+        let harness = spawn_test_server().await;
+        harness.engine.session().set_local_endpoints(None, 5980);
+
+        let stream = UnixStream::connect(&harness.paths.socket_path)
+            .await
+            .unwrap();
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+
+        let req_inv = IpcRequest {
+            id: Some(1),
+            method: "invite".to_string(),
+            params: serde_json::Value::Null,
+        };
+        let mut li = serde_json::to_string(&req_inv).unwrap();
+        li.push('\n');
+        writer.write_all(li.as_bytes()).await.unwrap();
+        let resp_inv: IpcResponse = serde_json::from_str(
+            &timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let res = resp_inv.result.unwrap();
+        let leader_addr = res["leader_addr"].as_str().unwrap();
+        assert!(
+            leader_addr.contains(':'),
+            "leader_addr must include port: {leader_addr}"
+        );
+        let join_cmd = res["join_command"].as_str().unwrap();
+        assert!(
+            join_cmd.contains("--leader-clock-port 5980"),
+            "invite should include non-default clock port: {join_cmd}"
+        );
+
+        let shutdown_notify = harness.engine.shutdown_handle();
+        let notified = shutdown_notify.notified();
+        let req_shut = IpcRequest {
+            id: Some(2),
+            method: "shutdown".to_string(),
+            params: serde_json::Value::Null,
+        };
+        let mut ls = serde_json::to_string(&req_shut).unwrap();
+        ls.push('\n');
+        writer.write_all(ls.as_bytes()).await.unwrap();
+        let resp_shut: IpcResponse = serde_json::from_str(
+            &timeout(Duration::from_secs(2), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(resp_shut.error.is_none());
+        timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("shutdown_handle should notify on IPC shutdown");
     }
 }

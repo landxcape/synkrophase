@@ -35,6 +35,7 @@ pub struct SynkroEngine {
     command_tx: mpsc::UnboundedSender<EngineCommand>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
     abort_handles: std::sync::Mutex<Vec<tokio::task::AbortHandle>>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
 }
 
 impl SynkroEngine {
@@ -60,8 +61,17 @@ impl SynkroEngine {
             command_tx,
             event_tx,
             abort_handles: std::sync::Mutex::new(abort_handles),
+            shutdown_notify: Arc::new(tokio::sync::Notify::new()),
         };
         (engine, command_rx)
+    }
+
+    pub fn shutdown_handle(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.shutdown_notify)
+    }
+
+    pub fn current_leader_addr(&self) -> Option<SocketAddr> {
+        self.session.leader_socket_addr().or(self.leader_addr)
     }
 
     pub fn session(&self) -> Arc<SessionState> {
@@ -81,7 +91,7 @@ impl SynkroEngine {
     }
 
     pub fn leader_addr(&self) -> Option<SocketAddr> {
-        self.leader_addr
+        self.current_leader_addr()
     }
 
     pub fn socket(&self) -> Arc<UdpSocket> {
@@ -114,34 +124,44 @@ impl SynkroEngine {
             EngineCommand::AssignRole { target, new_role } => {
                 self.handle_assign_role(target, new_role).await?;
             }
-            EngineCommand::Shutdown => {}
+            EngineCommand::Shutdown => {
+                self.shutdown_notify.notify_waiters();
+            }
         }
         Ok(())
     }
 
     async fn handle_assign_role(&self, target: Uuid, new_role: Role) -> Result<()> {
+        if new_role == Role::Leader {
+            return self.handle_transfer_leadership(target).await;
+        }
+
         let envelope = Envelope {
             sender: self.session.self_id(),
             payload: Message::AssignRole { target, new_role },
         };
 
         if self.session.is_leader() {
-            if let Ok(bytes) = serialize(&envelope) {
+            self.session.apply_role_assignment(target, new_role);
+            let role_assigned = Envelope {
+                sender: self.session.self_id(),
+                payload: Message::RoleAssigned {
+                    target,
+                    new_role,
+                    actor: self.session.self_id(),
+                },
+            };
+            if let Ok(bytes) = serialize(&role_assigned) {
                 for addr in self.session.peer_socket_addrs() {
                     let _ = self.socket.send_to(&bytes, addr).await;
                 }
-            }
-            if new_role == Role::Leader {
-                self.session.demote_from_leader(target);
-            } else {
-                self.session.apply_role_assignment(target, new_role);
             }
             let target_name = self.session.display_name(&target);
             let _ = self.event_tx.send(AppEvent::Log {
                 source: "System".to_string(),
                 text: format!("Assigned role [{:?}] to {}", new_role, target_name),
             });
-        } else if let Some(addr) = self.leader_addr {
+        } else if let Some(addr) = self.current_leader_addr() {
             if let Ok(bytes) = serialize(&envelope) {
                 let _ = self.socket.send_to(&bytes, addr).await;
             }
@@ -187,7 +207,7 @@ impl SynkroEngine {
                 }
             }
             let _ = self.scheduler.execute_intent(&intent).await;
-        } else if let Some(addr) = self.leader_addr {
+        } else if let Some(addr) = self.current_leader_addr() {
             let pos = match action {
                 PlaybackAction::Seek { target_position_us } => target_position_us,
                 _ => playback_state.position_us,
@@ -231,7 +251,7 @@ impl SynkroEngine {
                 source: device_name,
                 text,
             });
-        } else if let Some(addr) = self.leader_addr {
+        } else if let Some(addr) = self.current_leader_addr() {
             let envelope = Envelope {
                 sender: self_id,
                 payload: Message::Chat {
@@ -252,6 +272,14 @@ impl SynkroEngine {
     }
 
     async fn handle_sync_volume(&self, target_vol: Option<u8>) -> Result<()> {
+        if self.session.role() < Role::Moderator {
+            let _ = self.event_tx.send(AppEvent::Log {
+                source: "System".to_string(),
+                text: "Permission Denied: Only Moderators can adjust room volume.".to_string(),
+            });
+            return Ok(());
+        }
+
         let vol = match target_vol {
             Some(v) => v,
             None => self.controller.get_volume().await.unwrap_or(50),
@@ -274,7 +302,7 @@ impl SynkroEngine {
                 for addr in self.session.peer_socket_addrs() {
                     let _ = self.socket.send_to(&bytes, addr).await;
                 }
-            } else if let Some(addr) = self.leader_addr {
+            } else if let Some(addr) = self.current_leader_addr() {
                 let _ = self.socket.send_to(&bytes, addr).await;
             }
         }
@@ -308,7 +336,7 @@ impl SynkroEngine {
                     let _ = self.socket.send_to(&bytes, addr).await;
                 }
             }
-        } else if let Some(addr) = self.leader_addr {
+        } else if let Some(addr) = self.current_leader_addr() {
             if let Ok(bytes) = serialize(&envelope) {
                 let _ = self.socket.send_to(&bytes, addr).await;
             }
@@ -331,7 +359,7 @@ impl SynkroEngine {
             for addr in self.session.peer_socket_addrs() {
                 let _ = self.socket.send_to(&bytes, addr).await;
             }
-            if let Some(leader) = self.leader_addr {
+            if let Some(leader) = self.current_leader_addr() {
                 let _ = self.socket.send_to(&bytes, leader).await;
             }
         }

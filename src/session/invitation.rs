@@ -26,18 +26,32 @@ impl RoomInvitation {
 
     /// Formats the canonical CLI command to join the room.
     pub fn cli_command(&self) -> String {
-        format!(
-            "synkro join {} --leader-addr {}",
-            self.room_code, self.leader_addr
-        )
+        if self.clock_port != crate::cli::args::DEFAULT_CLOCK_PORT {
+            format!(
+                "synkro join {} --leader-addr {} --leader-clock-port {}",
+                self.room_code, self.leader_addr, self.clock_port
+            )
+        } else {
+            format!(
+                "synkro join {} --leader-addr {}",
+                self.room_code, self.leader_addr
+            )
+        }
     }
 
     /// Formats a shareable URI.
     pub fn uri(&self) -> String {
-        format!(
-            "synkro://{}/join?leader={}",
-            self.room_code, self.leader_addr
-        )
+        if self.clock_port != crate::cli::args::DEFAULT_CLOCK_PORT {
+            format!(
+                "synkro://{}/join?leader={}&clock_port={}",
+                self.room_code, self.leader_addr, self.clock_port
+            )
+        } else {
+            format!(
+                "synkro://{}/join?leader={}",
+                self.room_code, self.leader_addr
+            )
+        }
     }
 
     /// Copies the canonical CLI command into the system clipboard.

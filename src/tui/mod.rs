@@ -23,6 +23,37 @@ pub use app::{AppEvent, TuiApp};
 pub use attached::run_attached_tui;
 pub use backend::{IpcBackend, LocalEngineBackend, TuiBackend};
 
+pub(super) struct TerminalGuard(bool);
+
+impl TerminalGuard {
+    pub(super) fn enter() -> Result<Self> {
+        enable_raw_mode()?;
+        if let Err(e) = execute!(stdout(), EnterAlternateScreen) {
+            let _ = disable_raw_mode();
+            return Err(e.into());
+        }
+        Ok(Self(true))
+    }
+
+    pub(super) fn finish(mut self) -> Result<()> {
+        if self.0 {
+            self.0 = false;
+            disable_raw_mode()?;
+            execute!(stdout(), LeaveAlternateScreen, crossterm::cursor::Show)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = disable_raw_mode();
+            let _ = execute!(stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+        }
+    }
+}
+
 pub async fn run_tui(
     engine: Arc<SynkroEngine>,
     room_code: String,
@@ -31,10 +62,8 @@ pub async fn run_tui(
     mut event_rx: mpsc::UnboundedReceiver<AppEvent>,
     event_tx: mpsc::UnboundedSender<AppEvent>,
 ) -> Result<()> {
-    enable_raw_mode()?;
-    let mut stdout = stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let crossterm_backend = CrosstermBackend::new(stdout);
+    let terminal_guard = TerminalGuard::enter()?;
+    let crossterm_backend = CrosstermBackend::new(stdout());
     let mut terminal = Terminal::new(crossterm_backend)?;
 
     let session = engine.session();
@@ -63,7 +92,7 @@ pub async fn run_tui(
     // Terminal keyboard event reader task
     let mut reader = EventStream::new();
     let event_tx_keys = event_tx.clone();
-    tokio::spawn(async move {
+    let key_task = tokio::spawn(async move {
         while let Some(Ok(event)) = reader.next().await {
             if let Event::Key(key) = event {
                 let _ = event_tx_keys.send(AppEvent::Key(key));
@@ -75,7 +104,7 @@ pub async fn run_tui(
     let event_tx_tick = event_tx.clone();
     let controller_poll = Arc::clone(&controller);
     let clock_poll = engine.clock();
-    tokio::spawn(async move {
+    let tick_task = tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_millis(200)).await;
             if let Ok(state) = controller_poll.get_playback_state().await {
@@ -109,7 +138,9 @@ pub async fn run_tui(
             match event {
                 AppEvent::Tick => {}
                 AppEvent::Key(key) => {
-                    event::handle_key_event(&mut app, key, &backend).await?;
+                    if let Err(e) = event::handle_key_event(&mut app, key, &backend).await {
+                        app.add_log("Error".to_string(), e.to_string());
+                    }
                 }
                 AppEvent::Log { source, text } => {
                     app.add_log(source, text);
@@ -128,13 +159,23 @@ pub async fn run_tui(
                 AppEvent::PeerListUpdate(peers) => {
                     app.update_peer_list(peers);
                 }
+                AppEvent::RoleUpdate(role) => {
+                    if app.role != role {
+                        app.add_log(
+                            "System".to_string(),
+                            format!("Role updated: {:?} -> {:?}", app.role, role),
+                        );
+                        app.role = role;
+                        app.is_leader = matches!(role, crate::protocol::messages::Role::Leader);
+                    }
+                }
             }
         }
     }
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
+    key_task.abort();
+    tick_task.abort();
+    terminal_guard.finish()?;
 
     Ok(())
 }

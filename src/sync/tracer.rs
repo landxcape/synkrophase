@@ -23,13 +23,40 @@ impl TimelineTracer {
     /// - For the final 5ms up to the exact microsecond deadline, uses micro-polling / yielding
     ///   against the reference clock, eliminating OS timer wheel scheduling jitter.
     pub async fn wait_until_deadline(&self, deadline_ref_time: u64) {
-        let now = self.clock.reference_now();
-        if now >= deadline_ref_time {
+        let initial_now = self.clock.reference_now();
+        if initial_now >= deadline_ref_time {
             return;
         }
 
-        let wait_us = deadline_ref_time - now;
-        sleep(Duration::from_micros(wait_us)).await;
+        let start = tokio::time::Instant::now();
+        let initial_wait = Duration::from_micros(deadline_ref_time - initial_now);
+
+        loop {
+            let now = self.clock.reference_now();
+            if now >= deadline_ref_time {
+                return;
+            }
+
+            let remaining = deadline_ref_time - now;
+            if remaining > 5_000 {
+                let prev = now;
+                sleep(Duration::from_micros(remaining - 5_000)).await;
+                if self.clock.reference_now() == prev {
+                    if let Some(left) = initial_wait.checked_sub(start.elapsed())
+                        && !left.is_zero()
+                    {
+                        sleep(left).await;
+                    }
+                    return;
+                }
+            } else if now == initial_now && start.elapsed() >= initial_wait {
+                return;
+            } else if remaining > 500 {
+                sleep(Duration::from_micros(500)).await;
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
     }
 }
 

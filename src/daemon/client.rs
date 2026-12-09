@@ -58,7 +58,15 @@ impl IpcClient {
 
             let stream = match UnixStream::connect(&paths.socket_path).await {
                 Ok(s) => s,
-                Err(_) => return Ok(None),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(SynkroError::Network(e)),
             };
 
             let req = IpcRequest {
@@ -80,7 +88,19 @@ impl IpcClient {
             let mut lines = BufReader::new(reader).lines();
             let line = match timeout(Duration::from_secs(2), lines.next_line()).await {
                 Ok(Ok(Some(l))) => l,
-                _ => return Ok(None),
+                Ok(Ok(None)) => {
+                    return Err(SynkroError::Network(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "Daemon closed IPC connection before responding",
+                    )));
+                }
+                Ok(Err(e)) => return Err(SynkroError::Network(e)),
+                Err(_) => {
+                    return Err(SynkroError::Network(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "Timed out waiting for daemon IPC response",
+                    )));
+                }
             };
 
             let resp: IpcResponse = serde_json::from_str(&line)

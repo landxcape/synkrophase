@@ -34,12 +34,22 @@ impl PeerRegistry {
         peers.insert(id, entry);
     }
 
-    pub fn upsert(&self, info: PeerInfo, addr: SocketAddr) {
+    pub fn upsert(&self, mut info: PeerInfo, addr: SocketAddr) {
         let mut peers = self.peers.write().unwrap();
+        if addr.port() != 0 && !addr.ip().is_unspecified() && info.session_addr.is_none() {
+            info.session_addr = Some(addr);
+        }
         if let Some(existing) = peers.get_mut(&info.device_id) {
             existing.last_heartbeat = Instant::now();
-            if addr.port() != 0 {
+            if addr.port() != 0 && !addr.ip().is_unspecified() {
                 existing.addr = addr;
+                existing.info.session_addr = Some(addr);
+            } else if let Some(s_addr) = info.session_addr {
+                existing.addr = s_addr;
+                existing.info.session_addr = Some(s_addr);
+            }
+            if info.clock_port != 0 {
+                existing.info.clock_port = info.clock_port;
             }
             existing.info.clock_offset_us = info.clock_offset_us;
             existing.info.role = info.role;
@@ -47,14 +57,70 @@ impl PeerRegistry {
                 existing.info.name = info.name.clone();
             }
         } else {
+            let resolved_addr = if addr.port() != 0 && !addr.ip().is_unspecified() {
+                addr
+            } else {
+                info.session_addr.unwrap_or(addr)
+            };
             peers.insert(
                 info.device_id,
                 PeerEntry {
                     info,
-                    addr,
+                    addr: resolved_addr,
                     last_heartbeat: Instant::now(),
                 },
             );
+        }
+    }
+
+    /// Updates heartbeat liveness, endpoints, and telemetry without allowing
+    /// unauthenticated role escalation over an already-registered peer.
+    pub fn upsert_heartbeat(&self, mut info: PeerInfo, addr: SocketAddr) {
+        let mut peers = self.peers.write().unwrap();
+        if addr.port() != 0 && !addr.ip().is_unspecified() && info.session_addr.is_none() {
+            info.session_addr = Some(addr);
+        }
+        if let Some(existing) = peers.get_mut(&info.device_id) {
+            existing.last_heartbeat = Instant::now();
+            if addr.port() != 0 && !addr.ip().is_unspecified() {
+                existing.addr = addr;
+                existing.info.session_addr = Some(addr);
+            } else if let Some(s_addr) = info.session_addr {
+                existing.addr = s_addr;
+                existing.info.session_addr = Some(s_addr);
+            }
+            if info.clock_port != 0 {
+                existing.info.clock_port = info.clock_port;
+            }
+            existing.info.clock_offset_us = info.clock_offset_us;
+            if info.name != "Unknown" {
+                existing.info.name = info.name.clone();
+            }
+        } else {
+            let resolved_addr = if addr.port() != 0 && !addr.ip().is_unspecified() {
+                addr
+            } else {
+                info.session_addr.unwrap_or(addr)
+            };
+            peers.insert(
+                info.device_id,
+                PeerEntry {
+                    info,
+                    addr: resolved_addr,
+                    last_heartbeat: Instant::now(),
+                },
+            );
+        }
+    }
+
+    pub fn touch_peer_addr(&self, id: &Uuid, addr: SocketAddr) {
+        let mut peers = self.peers.write().unwrap();
+        if let Some(existing) = peers.get_mut(id) {
+            existing.last_heartbeat = Instant::now();
+            if addr.port() != 0 && !addr.ip().is_unspecified() {
+                existing.addr = addr;
+                existing.info.session_addr = Some(addr);
+            }
         }
     }
 
@@ -76,6 +142,11 @@ impl PeerRegistry {
     pub fn get_addr(&self, id: &Uuid) -> Option<SocketAddr> {
         let peers = self.peers.read().unwrap();
         peers.get(id).map(|entry| entry.addr)
+    }
+
+    pub fn get_clock_port(&self, id: &Uuid) -> Option<u16> {
+        let peers = self.peers.read().unwrap();
+        peers.get(id).map(|entry| entry.info.clock_port)
     }
 
     pub fn set_role(&self, id: &Uuid, role: Role) {
@@ -104,8 +175,13 @@ impl PeerRegistry {
     }
 
     pub fn prune_expired(&self, timeout: Duration) -> Vec<Uuid> {
-        let expired = self.expired_peers(timeout);
         let mut peers = self.peers.write().unwrap();
+        let now = Instant::now();
+        let expired: Vec<Uuid> = peers
+            .iter()
+            .filter(|(_, entry)| now.duration_since(entry.last_heartbeat) > timeout)
+            .map(|(id, _)| *id)
+            .collect();
         for id in &expired {
             peers.remove(id);
         }
@@ -189,6 +265,8 @@ mod tests {
             clock_offset_us: 0,
             last_seen: 0,
             role: crate::protocol::messages::Role::Listener,
+            session_addr: Some(addr),
+            clock_port: 5870,
         };
 
         registry.add(

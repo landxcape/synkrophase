@@ -70,26 +70,35 @@ impl TuiBackend for LocalEngineBackend {
         let room_code = self.engine.session().room_code().to_string();
         let is_leader = self.engine.session().is_leader();
         let leader_addr = if is_leader {
+            let port = self
+                .engine
+                .socket()
+                .local_addr()
+                .map(|a| a.port())
+                .unwrap_or(0);
             if let Ok(ip) = local_ip_address::local_ip() {
-                format!(
-                    "{ip}:{}",
-                    self.engine
-                        .socket()
-                        .local_addr()
-                        .map(|a| a.port())
-                        .unwrap_or(0)
-                )
+                format!("{ip}:{port}")
             } else {
-                "127.0.0.1".to_string()
+                format!("127.0.0.1:{port}")
             }
         } else if let Some(addr) = self.engine.leader_addr() {
             addr.to_string()
         } else {
             "unknown".to_string()
         };
-        Ok(Some(format!(
-            "synkro join {room_code} --leader-addr {leader_addr}"
-        )))
+        let clock_port = if is_leader {
+            self.engine.session().self_clock_port()
+        } else {
+            self.engine.session().leader_clock_port()
+        };
+        let cmd = if clock_port != crate::cli::args::DEFAULT_CLOCK_PORT {
+            format!(
+                "synkro join {room_code} --leader-addr {leader_addr} --leader-clock-port {clock_port}"
+            )
+        } else {
+            format!("synkro join {room_code} --leader-addr {leader_addr}")
+        };
+        Ok(Some(cmd))
     }
 }
 

@@ -3,6 +3,28 @@
 All notable changes to Synkrophase are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-09
+
+### Added
+- **Peer Endpoint Wire Metadata (`PeerInfo`)**: Extended `PeerInfo` with serde-defaulted `session_addr` and `clock_port` fields, propagating non-default clock ports via mDNS TXT records, `RoomInvitation`, and IPC `"invite"` responses so peers can dynamically resolve leader endpoints across failover.
+- **IPC Peer Lookup & Leader Promotion**: Added `resolve_target_uuid` supporting full UUIDs, UUID prefixes, and peer name/prefix lookup across `"transfer"` and `"assign_role"`, and enabled `"Leader"` role assignment via IPC.
+- **Live Diagnostic Probes (`synkro doctor`)**: Upgraded `check_multicast` to run an active UDP multicast loopback send/receive probe on `224.0.0.251`, added Unix IPC socket responsiveness verification for running daemons, and added stale PID file detection/cleanup in `synkro doctor --fix`.
+- **Simulation Live Mock Controller (`MockMediaController::with_live_clock`)**: Preserved deterministic static positioning for unit tests while enabling elapsed playback advancement, persistent volume, and track transitions for `--mock-controller` CLI/daemon testing.
+
+### Changed
+- **Moderator Zero-Touch Scoping**: Kept Leader zero-touch control full (`Play`, `Pause`, `Scrub`, `TrackTransition`), while scoping Moderator zero-touch monitoring to `Play`/`Pause` and large scrubs (`> 1.5s`), eliminating spurious `NextTrack` proposals on natural song completion. Moderator track skips remain available via CLI, TUI, and GUI.
+- **Sync Timing & Hybrid Pre-Dispatch**: Updated `SyncConfig` defaults (`zone1_threshold_ms: 80`, `clock_refresh_secs: 10`, `sync_eval_interval_ms: 500`), upgraded `TimelineTracer::wait_until_deadline` to hybrid coarse-sleep + micro-poll with frozen-clock safety, and isolated read-only `DriftEvaluator::evaluate_drift` from control-loop state.
+- **Daemon Launch & Status Hardening**: Forwarded global `--name`, `--ephemeral`, and `--mock-controller` (`SYNKRO_MOCK_CONTROLLER`) flags through `synkro daemon start` to `synkro daemon run`, polling child liveness (surfacing tail logs on immediate exit) and actual Unix socket connectability up to 3.5s, plus added 3s read timeouts and error propagation in `status_daemon` and `IpcClient`.
+
+### Fixed
+- **Multi-Slot Echo Suppression & Track-Change Guards**: Converted `ExpectedPlayerState` to independent per-dimension slots (`playing_set_at`, `position_set_at`), pre-registered expectations before async OS commands, skipped redundant resume seeks within 300ms, and suppressed scrub echo detection during track transitions.
+- **Failover, Clock Reset, & Case-Insensitive Rooms**: Enforced case-insensitive `room_code` matching across joins and heartbeats, reset PTP sync state (`ClockSync::reset_sync`) on leadership transitions, demoted prior leaders cleanly to `Moderator` while preserving `Listener` peers (`recognize_leader`), and dynamically tracked `current_leader_addr()`.
+- **Platform Media Controllers (macOS, Linux, Windows)**: Escaped AppleScript strings (`escape_applescript_str`), validated/normalized Spotify URIs, switched macOS position/duration parsing to integer ms with locale comma-decimal handling and `-1743` error surfacing, cached macOS state for 100ms, canonicalized Linux Spotify web URLs and fixed MPRIS `Seek` fallback, and fixed Windows GSMTC session priority ordering and rate-scaled position extrapolation.
+- **TUI & IPC Resilience**: Added RAII `TerminalGuard` cleanup and non-fatal key error logging in foreground and attached TUI loops, synced `AppEvent::RoleUpdate`, validated `/seek` and `/vol` slash commands, clamped log scroll to viewport height, handled broadcast `RecvError::Lagged`, and included self in `DaemonStatusSnapshot.peers`.
+
+### Security
+- **Strict RBAC & Non-Authoritative Heartbeats**: Prevented heartbeats from mutating existing peer roles, ignored `LeaderElected` / `TransferLeadership` / `AssignRole` / `RoleAssigned` messages from unauthorized or non-leader senders, enforced role checks on `SetVolume` and playback intents, and verified room split-brain resolution deterministically by lowest UUID.
+
 ## [0.8.5] - 2026-11-07
 
 ### Added

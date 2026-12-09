@@ -24,7 +24,6 @@ pub struct SessionMessageRuntime {
     controller: Option<Arc<dyn crate::controller::MediaController>>,
     clock: Option<Arc<ClockSync>>,
     event_tx: Option<mpsc::UnboundedSender<AppEvent>>,
-    name: String,
 }
 
 pub fn print_event(msg: &str) {
@@ -32,7 +31,7 @@ pub fn print_event(msg: &str) {
 }
 
 impl SessionMessageRuntime {
-    pub fn new(session: Arc<SessionState>, name: String) -> Self {
+    pub fn new(session: Arc<SessionState>, _name: String) -> Self {
         Self {
             session,
             playback: None,
@@ -41,7 +40,6 @@ impl SessionMessageRuntime {
             controller: None,
             clock: None,
             event_tx: None,
-            name,
         }
     }
 
@@ -104,23 +102,7 @@ impl SessionMessageRuntime {
     }
 
     fn self_peer_info(&self) -> PeerInfo {
-        PeerInfo {
-            device_id: self.session.self_id(),
-            name: self.name.clone(),
-            clock_offset_us: 0,
-            last_seen: 0,
-            role: self.session.role(),
-        }
-    }
-
-    fn peer_info_for(sender: Uuid) -> PeerInfo {
-        PeerInfo {
-            device_id: sender,
-            name: "Unknown".into(),
-            clock_offset_us: 0,
-            last_seen: 0,
-            role: Role::Listener,
-        }
+        self.session.self_info()
     }
 
     pub fn process_message(&self, message: Message) -> Result<()> {
@@ -190,7 +172,7 @@ impl SessionMessageRuntime {
 
         match envelope.payload {
             Message::JoinRequest { room_code, name } => {
-                if room_code != self.session.room_code() {
+                if !room_code.eq_ignore_ascii_case(self.session.room_code()) {
                     self.log_system(format!(
                         "[Warning] Rejected join from {} due to room code mismatch ({} != {})",
                         name,
@@ -200,12 +182,15 @@ impl SessionMessageRuntime {
                     return Ok(());
                 }
 
-                // Assign Role: First joiner is Moderator, others are Listeners.
-                let assigned_role = if self.session.peer_ids().is_empty() {
-                    Role::Moderator
-                } else {
-                    Role::Listener
-                };
+                // Assign Role: preserve existing role on retry; otherwise first joiner is Moderator.
+                let assigned_role =
+                    if let Some(existing_role) = self.session.get_peer_role(&envelope.sender) {
+                        existing_role
+                    } else if self.session.peer_ids().is_empty() {
+                        Role::Moderator
+                    } else {
+                        Role::Listener
+                    };
 
                 let peer_info = PeerInfo {
                     device_id: envelope.sender,
@@ -213,6 +198,8 @@ impl SessionMessageRuntime {
                     clock_offset_us: 0,
                     last_seen: 0,
                     role: assigned_role,
+                    session_addr: Some(src),
+                    clock_port: crate::cli::args::DEFAULT_CLOCK_PORT,
                 };
 
                 self.session.record_peer_heartbeat(peer_info.clone(), src);
@@ -311,12 +298,23 @@ impl SessionMessageRuntime {
                     let anchor_opt = current_anchor;
                     let clock_opt = self.clock.as_ref().map(Arc::clone);
                     let evaluator_opt = self.drift_evaluator.as_ref().map(Arc::clone);
+                    let session_clone = Arc::clone(&self.session);
+                    if let Some(ref evaluator) = evaluator_opt {
+                        evaluator.enter_buffering(std::time::Duration::from_millis(2500));
+                    }
+                    if let Some(ref anchor) = anchor_opt {
+                        self.session.expect_playback_state(
+                            Some(anchor.is_playing),
+                            Some(anchor.media_position_us),
+                        );
+                    }
                     tokio::spawn(async move {
                         if let Some(ref track) = current_track {
                             let _ = controller.load_track(track).await;
                         }
                         if let Some(anchor) = anchor_opt {
                             if anchor.is_playing {
+                                session_clone.expect_playback_state(Some(true), None);
                                 let _ = controller.play().await;
                                 if let Some(clock) = clock_opt {
                                     let now = clock.reference_now();
@@ -325,11 +323,20 @@ impl SessionMessageRuntime {
                                         * anchor.playback_rate as f64)
                                         as i64;
                                     let target_pos = anchor.media_position_us + elapsed_us;
+                                    session_clone.expect_playback_state(None, Some(target_pos));
                                     let _ = controller.seek_to(target_pos).await;
                                 } else {
+                                    session_clone.expect_playback_state(
+                                        None,
+                                        Some(anchor.media_position_us),
+                                    );
                                     let _ = controller.seek_to(anchor.media_position_us).await;
                                 }
                             } else {
+                                session_clone.expect_playback_state(
+                                    Some(false),
+                                    Some(anchor.media_position_us),
+                                );
                                 let _ = controller.pause().await;
                                 let _ = controller.seek_to(anchor.media_position_us).await;
                             }
@@ -386,6 +393,10 @@ impl SessionMessageRuntime {
 
                     if heir == self.session.self_id() {
                         self.session.promote_to_leader();
+                        if let Some(clock) = &self.clock {
+                            clock.reset_sync();
+                        }
+                        self.session.set_clock_offset(0);
                         self.log_system("Host has left. You have been elected as the new Leader!");
                         let envelope = Envelope {
                             sender: self.session.self_id(),
@@ -397,7 +408,7 @@ impl SessionMessageRuntime {
                             }
                         }
                     } else {
-                        self.session.set_leader_id(heir);
+                        self.session.recognize_leader(heir);
                         let name = self.session.display_name(&heir);
                         self.log_system(format!(
                             "Host has left. {} is elected as the new Leader.",
@@ -409,11 +420,12 @@ impl SessionMessageRuntime {
                 Ok(())
             }
             Message::Heartbeat { room_code, info } => {
-                if room_code != self.session.room_code() {
+                if !room_code.eq_ignore_ascii_case(self.session.room_code()) {
                     return Ok(());
                 }
-                self.session.record_peer_heartbeat(info.clone(), src);
-                if info.role == Role::Leader {
+                self.session
+                    .record_peer_heartbeat_non_authoritative(info.clone(), src);
+                if info.role == Role::Leader && sender_role != Some(Role::Listener) {
                     if self.session.is_leader() && envelope.sender != self.session.self_id() {
                         // Split-brain detected: two nodes claim to be Leader!
                         // Tie-break deterministically: lowest UUID wins leadership.
@@ -433,17 +445,44 @@ impl SessionMessageRuntime {
                             );
                         }
                     } else if !self.session.is_leader() {
-                        self.session.set_leader_id(envelope.sender);
+                        let cur_leader = self.session.leader_id();
+                        if cur_leader == envelope.sender {
+                            self.session
+                                .apply_role_assignment(envelope.sender, Role::Leader);
+                        } else if !self.session.is_alive(&cur_leader)
+                            || (sender_role != Some(Role::Listener) && envelope.sender < cur_leader)
+                        {
+                            self.session.recognize_leader(envelope.sender);
+                        }
                     }
                 }
                 Ok(())
             }
             Message::LeaderElected(leader_id) => {
+                let cur_leader = self.session.leader_id();
+                let authorized = envelope.sender == cur_leader
+                    || (envelope.sender == leader_id
+                        && (!self.session.is_alive(&cur_leader)
+                            || leader_id < cur_leader
+                            || sender_role.is_some_and(|r| r >= Role::Moderator)));
+                if !authorized {
+                    tracing::warn!(
+                        sender = %envelope.sender,
+                        claimed = %leader_id,
+                        "Rejected unauthorized LeaderElected message"
+                    );
+                    return Ok(());
+                }
+
                 if leader_id == self.session.self_id() {
                     self.session.promote_to_leader();
+                    if let Some(clock) = &self.clock {
+                        clock.reset_sync();
+                    }
+                    self.session.set_clock_offset(0);
                     self.log_system("You have been elected as the Leader!");
                 } else {
-                    self.session.demote_from_leader(leader_id);
+                    self.session.recognize_leader(leader_id);
                     let name = self.session.display_name(&leader_id);
                     self.log_system(format!("{} is now the Leader.", name));
                 }
@@ -451,6 +490,13 @@ impl SessionMessageRuntime {
             }
             Message::TransferLeadership { to } => {
                 if !self.session.is_leader() {
+                    return Ok(());
+                }
+                if envelope.sender != self.session.self_id() && sender_role != Some(Role::Leader) {
+                    tracing::warn!(
+                        actor = %envelope.sender,
+                        "Rejected unauthorized TransferLeadership request"
+                    );
                     return Ok(());
                 }
                 if to == self.session.self_id() {
@@ -464,6 +510,9 @@ impl SessionMessageRuntime {
                 Ok(())
             }
             Message::AssignRole { target, new_role } => {
+                if !self.session.is_leader() {
+                    return Ok(());
+                }
                 if let Err(err) = self
                     .session
                     .can_assign_role(envelope.sender, target, new_role)
@@ -480,13 +529,11 @@ impl SessionMessageRuntime {
 
                 if new_role == Role::Leader {
                     // Leadership transfer
-                    if self.session.is_leader() {
-                        self.session.demote_from_leader(target);
-                        let name = self.session.display_name(&target);
-                        self.log_system(format!("Leadership transferred to {}", name));
-                        self.send_to_peers(socket, Message::LeaderElected(target))
-                            .await?;
-                    }
+                    self.session.demote_from_leader(target);
+                    let name = self.session.display_name(&target);
+                    self.log_system(format!("Leadership transferred to {}", name));
+                    self.send_to_peers(socket, Message::LeaderElected(target))
+                        .await?;
                 } else {
                     self.session.apply_role_assignment(target, new_role);
                     let target_name = self.session.display_name(&target);
@@ -511,7 +558,19 @@ impl SessionMessageRuntime {
                 new_role,
                 actor,
             } => {
-                self.session.apply_role_assignment(target, new_role);
+                if self.session.is_leader() || envelope.sender != self.session.leader_id() {
+                    tracing::warn!(
+                        sender = %envelope.sender,
+                        target = %target,
+                        "Rejected unauthorized RoleAssigned message from non-leader"
+                    );
+                    return Ok(());
+                }
+                if new_role == Role::Leader {
+                    self.session.recognize_leader(target);
+                } else {
+                    self.session.apply_role_assignment(target, new_role);
+                }
                 let target_name = self.session.display_name(&target);
                 let actor_name = self.session.display_name(&actor);
                 self.log_system(format!(
@@ -572,13 +631,7 @@ impl SessionMessageRuntime {
                 }
 
                 if envelope.sender != self.session.self_id() {
-                    let role = self
-                        .session
-                        .get_peer_role(&envelope.sender)
-                        .unwrap_or(Role::Listener);
-                    let mut info = Self::peer_info_for(envelope.sender);
-                    info.role = role;
-                    self.session.record_peer_heartbeat(info, src);
+                    self.session.touch_peer(&envelope.sender, src);
                 }
 
                 let updated = self.session.handle_queue_proposal(command.clone())?;
@@ -635,13 +688,7 @@ impl SessionMessageRuntime {
                 }
 
                 if self.session.is_leader() && envelope.sender != self.session.self_id() {
-                    let role = self
-                        .session
-                        .get_peer_role(&envelope.sender)
-                        .unwrap_or(Role::Listener);
-                    let mut info = Self::peer_info_for(envelope.sender);
-                    info.role = role;
-                    self.session.record_peer_heartbeat(info, src);
+                    self.session.touch_peer(&envelope.sender, src);
                 }
 
                 if let Some(playback) = &self.playback {
@@ -683,13 +730,7 @@ impl SessionMessageRuntime {
                 }
 
                 if self.session.is_leader() && envelope.sender != self.session.self_id() {
-                    let role = self
-                        .session
-                        .get_peer_role(&envelope.sender)
-                        .unwrap_or(Role::Listener);
-                    let mut info = Self::peer_info_for(envelope.sender);
-                    info.role = role;
-                    self.session.record_peer_heartbeat(info, src);
+                    self.session.touch_peer(&envelope.sender, src);
                 }
 
                 if let Some(playback) = &self.playback {
@@ -732,13 +773,7 @@ impl SessionMessageRuntime {
                 }
 
                 if self.session.is_leader() && envelope.sender != self.session.self_id() {
-                    let role = self
-                        .session
-                        .get_peer_role(&envelope.sender)
-                        .unwrap_or(Role::Listener);
-                    let mut info = Self::peer_info_for(envelope.sender);
-                    info.role = role;
-                    self.session.record_peer_heartbeat(info, src);
+                    self.session.touch_peer(&envelope.sender, src);
                 }
 
                 if let Some(playback) = &self.playback {
@@ -758,6 +793,9 @@ impl SessionMessageRuntime {
                 Ok(())
             }
             Message::Skip => {
+                if !self.session.is_leader() && envelope.sender != self.session.leader_id() {
+                    return Ok(());
+                }
                 let role = sender_role.unwrap_or(Role::Listener);
                 if role < Role::Moderator {
                     if self.session.is_leader() {
@@ -777,9 +815,21 @@ impl SessionMessageRuntime {
                 if let Some(controller) = &self.controller {
                     controller.next_track().await?;
                 }
+                if self.session.is_leader() {
+                    self.send_to_peers(
+                        socket,
+                        Message::NextTrack {
+                            actor: envelope.sender,
+                        },
+                    )
+                    .await?;
+                }
                 Ok(())
             }
             Message::NextTrack { actor } => {
+                if !self.session.is_leader() && envelope.sender != self.session.leader_id() {
+                    return Ok(());
+                }
                 let role = sender_role.unwrap_or(Role::Listener);
                 if role < Role::Moderator {
                     if self.session.is_leader() {
@@ -814,6 +864,9 @@ impl SessionMessageRuntime {
                 Ok(())
             }
             Message::PreviousTrack { actor } => {
+                if !self.session.is_leader() && envelope.sender != self.session.leader_id() {
+                    return Ok(());
+                }
                 let role = sender_role.unwrap_or(Role::Listener);
                 if role < Role::Moderator {
                     if self.session.is_leader() {
@@ -849,6 +902,9 @@ impl SessionMessageRuntime {
                 Ok(())
             }
             Message::SetVolume { volume, actor } => {
+                if !self.session.is_leader() && envelope.sender != self.session.leader_id() {
+                    return Ok(());
+                }
                 let role = sender_role.unwrap_or(Role::Listener);
                 if role < Role::Moderator {
                     if self.session.is_leader() {
@@ -884,13 +940,7 @@ impl SessionMessageRuntime {
             }
             Message::Chat { sender, text, .. } => {
                 if envelope.sender != self.session.self_id() {
-                    let role = self
-                        .session
-                        .get_peer_role(&envelope.sender)
-                        .unwrap_or(Role::Listener);
-                    let mut info = Self::peer_info_for(envelope.sender);
-                    info.role = role;
-                    self.session.record_peer_heartbeat(info, src);
+                    self.session.touch_peer(&envelope.sender, src);
                 }
 
                 let display_name = self.session.display_name(&sender);
@@ -982,12 +1032,20 @@ impl SessionMessageRuntime {
                             let _ = socket.send_to(&bytes, addr).await;
                         }
                     }
+                } else if !self.session.is_leader() && envelope.sender != self.session.leader_id() {
+                    return Ok(());
                 }
 
                 if let Some(scheduler) = &self.scheduler {
-                    let _ = scheduler.execute_intent(&intent).await;
-                }
-                if let Some(evaluator) = &self.drift_evaluator {
+                    let scheduler = Arc::clone(scheduler);
+                    let evaluator_opt = self.drift_evaluator.as_ref().map(Arc::clone);
+                    tokio::spawn(async move {
+                        let _ = scheduler.execute_intent(&intent).await;
+                        if let Some(evaluator) = evaluator_opt {
+                            evaluator.trigger_immediate();
+                        }
+                    });
+                } else if let Some(evaluator) = &self.drift_evaluator {
                     evaluator.trigger_immediate();
                 }
                 Ok(())
@@ -1011,6 +1069,12 @@ impl SessionMessageRuntime {
                 }
                 if let Some(evaluator) = &self.drift_evaluator {
                     evaluator.trigger_immediate();
+                }
+                Ok(())
+            }
+            Message::SystemLog(text) => {
+                if self.session.is_leader() || envelope.sender == self.session.leader_id() {
+                    self.log_system(text);
                 }
                 Ok(())
             }

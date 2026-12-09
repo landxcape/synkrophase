@@ -47,15 +47,12 @@ impl LeaderAnchorBroadcaster {
     pub async fn build_anchor_envelope(&self, sender: Uuid) -> Result<Envelope> {
         let t_start = self.clock.reference_now();
         let status = if let Some(controller) = &self.controller {
-            if let Ok(state) = controller.get_playback_state().await {
-                crate::sync::controller::PlaybackStatus {
-                    track_id: state.metadata.map(|m| m.title),
-                    position_us: state.position_us,
-                    rate: state.rate,
-                    is_playing: state.is_playing,
-                }
-            } else {
-                self.playback.status()
+            let state = controller.get_playback_state().await?;
+            crate::sync::controller::PlaybackStatus {
+                track_id: state.metadata.map(|m| m.title),
+                position_us: state.position_us,
+                rate: state.rate,
+                is_playing: state.is_playing,
             }
         } else {
             self.playback.status()
@@ -102,6 +99,15 @@ impl LeaderAnchorBroadcaster {
             // Poll cadence: check active player state every 250ms
             sleep(Duration::from_millis(250)).await;
 
+            if !self.session.is_leader() {
+                last_sample_ref_time = self.clock.reference_now();
+                last_sample_pos_us = 0;
+                last_track = None;
+                last_is_playing = None;
+                last_broadcast_ref_time = 0;
+                continue;
+            }
+
             let now_ref = self.clock.reference_now();
             let mut should_broadcast = false;
 
@@ -109,9 +115,11 @@ impl LeaderAnchorBroadcaster {
                 && let Ok(state) = controller.get_playback_state().await
             {
                 let current_track = state.metadata.as_ref().map(|m| m.title.clone());
+                let mut track_changed = false;
 
                 // Condition 1: Track changed in Spotify / Music!
                 if current_track != last_track && last_track.is_some() {
+                    track_changed = true;
                     tracing::info!(
                         prev = ?last_track,
                         curr = ?current_track,
@@ -191,8 +199,13 @@ impl LeaderAnchorBroadcaster {
                     }
                 }
 
-                // Condition 3: Timeline scrubbed (>1.5s position jump from continuous trajectory)
-                if state.is_playing && last_is_playing == Some(true) && last_sample_pos_us > 0 {
+                // Condition 3: Timeline scrubbed (>1.5s position jump from continuous trajectory).
+                // Skip when the track itself changed so resetting position to 0 doesn't emit a bogus Seek.
+                if !track_changed
+                    && state.is_playing
+                    && last_is_playing == Some(true)
+                    && last_sample_pos_us > 0
+                {
                     let elapsed_ref_us = (now_ref.saturating_sub(last_sample_ref_time) as f64
                         * state.rate as f64) as i64;
                     let expected_pos_us = last_sample_pos_us + elapsed_ref_us;

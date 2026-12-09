@@ -230,7 +230,14 @@ async fn main() -> Result<()> {
             .await
         }
         Commands::Daemon { command } => {
-            synkrophase::cli::handle_daemon_command(command, device, sync_config).await
+            synkrophase::cli::handle_daemon_command_with_options(
+                command,
+                device,
+                sync_config,
+                cli.ephemeral,
+                cli.mock_controller,
+            )
+            .await
         }
         Commands::Attach => {
             let paths = synkrophase::daemon::DaemonPaths::default_paths()?;

@@ -21,6 +21,7 @@ pub struct SessionInfo {
     pub room_code: String,
     pub leader_addr: SocketAddr,
     pub leader_id: Uuid,
+    pub clock_port: Option<u16>,
 }
 
 impl Discovery {
@@ -33,21 +34,41 @@ impl Discovery {
     }
 
     pub fn register_session(&self, room_code: &str, leader_id: Uuid, port: u16) -> Result<()> {
+        self.register_session_with_clock_port(
+            room_code,
+            leader_id,
+            port,
+            crate::cli::args::DEFAULT_CLOCK_PORT,
+        )
+    }
+
+    pub fn register_session_with_clock_port(
+        &self,
+        room_code: &str,
+        leader_id: Uuid,
+        port: u16,
+        clock_port: u16,
+    ) -> Result<()> {
         let instance_name = format!("{room_code}.{leader_id}");
         let host_ipv4 = match local_ip_address::local_ip() {
             Ok(std::net::IpAddr::V4(ipv4)) => ipv4.to_string(),
             _ => "".to_string(),
         };
+        let clock_port_str = clock_port.to_string();
+        let props = [("clock_port", clock_port_str.as_str())];
 
-        let service_info = ServiceInfo::new(
+        let mut service_info = ServiceInfo::new(
             SERVICE_TYPE,
             &instance_name,
             &format!("{instance_name}.local."),
             &host_ipv4,
             port,
-            None,
+            props.as_slice(),
         )
         .map_err(to_network_error)?;
+        if host_ipv4.is_empty() {
+            service_info = service_info.enable_addr_auto();
+        }
 
         let fullname = service_info.get_fullname().to_string();
         self.daemon
@@ -128,10 +149,14 @@ impl Discovery {
     fn resolved_to_session(info: &ResolvedService) -> Option<SessionInfo> {
         let (room_code, leader_id) = Self::parse_fullname(info.get_fullname())?;
         let leader_ip = first_ip(info)?;
+        let clock_port = info
+            .get_property_val_str("clock_port")
+            .and_then(|s| s.parse::<u16>().ok());
         Some(SessionInfo {
             room_code,
             leader_addr: SocketAddr::new(leader_ip, info.get_port()),
             leader_id,
+            clock_port,
         })
     }
 

@@ -44,18 +44,16 @@ impl FollowerZeroTouchMonitor {
         let mut last_track = initial_state
             .as_ref()
             .and_then(|s| s.metadata.as_ref().map(|m| m.title.clone()));
+        let mut was_active_moderator =
+            !self.session.is_leader() && self.session.role() >= Role::Moderator;
 
         loop {
             sleep(Duration::from_millis(250)).await;
 
-            if self.session.is_leader() {
-                // Leaders are already handled by LeaderAnchorBroadcaster
-                continue;
-            }
-
-            let role = self.session.role();
-            if role < Role::Moderator {
-                // Only Moderators and above have playback control authority
+            if self.session.is_leader() || self.session.role() < Role::Moderator {
+                // Only non-leader Moderators monitor local player changes for zero-touch sync;
+                // reset baseline readiness so promotion does not diff against stale pre-promotion state.
+                was_active_moderator = false;
                 continue;
             }
 
@@ -64,6 +62,18 @@ impl FollowerZeroTouchMonitor {
             };
 
             let now = std::time::Instant::now();
+            let current_track = state.metadata.as_ref().map(|m| m.title.clone());
+
+            if !was_active_moderator {
+                last_playing = state.is_playing;
+                last_sample_time = now;
+                last_sample_pos = state.position_us;
+                last_track = current_track;
+                was_active_moderator = true;
+                continue;
+            }
+
+            let track_changed = last_track.is_some() && current_track != last_track;
 
             // 1. Play/Pause detection
             if state.is_playing != last_playing {
@@ -97,8 +107,9 @@ impl FollowerZeroTouchMonitor {
                 last_sample_pos = state.position_us;
             }
 
-            // 2. Timeline scrub detection (>1.5s jump from continuous playback)
-            if state.is_playing && last_playing && last_sample_pos > 0 {
+            // 2. Timeline scrub detection (>1.5s jump from continuous playback).
+            // Skip when track changed so resetting to 0:00 on a new track never emits a bogus Seek.
+            if !track_changed && state.is_playing && last_playing && last_sample_pos > 0 {
                 let elapsed_us = now.duration_since(last_sample_time).as_micros() as i64;
                 let expected_pos_us =
                     last_sample_pos + (elapsed_us as f64 * state.rate as f64) as i64;
@@ -127,26 +138,15 @@ impl FollowerZeroTouchMonitor {
                 }
             }
 
-            // 3. Track skip detection
-            let current_track = state.metadata.as_ref().map(|m| m.title.clone());
-            if current_track != last_track && last_track.is_some() {
-                tracing::info!(
-                    prev = ?last_track,
-                    curr = ?current_track,
-                    "Zero-touch track skip detected by Moderator"
-                );
-                let _ = self
-                    .engine
-                    .send_command(EngineCommand::PlaybackAction(PlaybackAction::NextTrack));
-                last_track = current_track.clone();
+            // Track transitions on Moderators are driven via CLI/TUI/GUI commands or Leader TrackTransition
+            // to avoid natural end-of-song skip storms; keep track baseline current.
+            if track_changed || (last_track.is_none() && current_track.is_some()) {
+                last_track = current_track;
             }
 
             last_sample_time = now;
             last_sample_pos = state.position_us;
             last_playing = state.is_playing;
-            if last_track.is_none() && current_track.is_some() {
-                last_track = current_track;
-            }
         }
     }
 }

@@ -588,8 +588,10 @@ async fn test_closed_loop_seek_priming_auto_calibration() {
     let _ = evaluator.evaluate_and_reconcile(&anchor).await.unwrap();
     assert_eq!(evaluator.seek_priming_lead_us(), 150_000);
 
-    // 5. Another seek incorporates the new 150ms lead
-    controller.seek_to(10_300_000).await.unwrap(); // trigger seek again
+    // 5. Another seek incorporates the new 150ms lead (2nd consecutive outlier triggers seek)
+    controller.seek_to(10_300_000).await.unwrap();
+    let first = evaluator.evaluate_and_reconcile(&anchor).await.unwrap();
+    assert!(matches!(first, DriftAction::InSync { .. }));
     let action = evaluator.evaluate_and_reconcile(&anchor).await.unwrap();
     match action {
         DriftAction::MicroSeek {
@@ -769,4 +771,90 @@ async fn test_drift_evaluator_state_transition_arms_buffering_period() {
             second_action
         ),
     }
+}
+
+#[tokio::test]
+async fn test_evaluate_drift_is_readonly_and_isolated() {
+    let clock = Arc::new(TestClock { now: 1_000_000 });
+    let controller = Arc::new(MockMediaController::new());
+    controller.play().await.unwrap();
+    controller.seek_to(10_500_000).await.unwrap();
+
+    let evaluator = DriftEvaluator::new(clock, controller.clone(), 50_000);
+    let anchor = SyncAnchor {
+        reference_time: 1_000_000,
+        media_position_us: 10_000_000,
+        playback_rate: 1.0,
+        is_playing: true,
+        track_title: Some("ReadOnly Check".into()),
+    };
+
+    for _ in 0..5 {
+        let (drift_us, zone, _) = evaluator.evaluate_drift(&anchor).await.unwrap();
+        assert_eq!(zone, 3);
+        assert_eq!(drift_us, 500_000);
+    }
+
+    // Read-only telemetry evaluation must not seek or alter playing state
+    let state = controller.get_playback_state().await.unwrap();
+    assert_eq!(state.position_us, 10_500_000);
+    assert!(state.is_playing);
+}
+
+#[tokio::test]
+async fn test_paused_different_track_suppresses_seek_while_same_track_aligns() {
+    use synkrophase::protocol::messages::TrackIdentity;
+
+    let clock = Arc::new(TestClock { now: 1_000_000 });
+    let controller = Arc::new(MockMediaController::new());
+    controller
+        .load_track(&TrackIdentity {
+            title: "Song A".into(),
+            artist: None,
+            album: None,
+            spotify_uri: None,
+            apple_music_id: None,
+            duration_us: Some(180_000_000),
+        })
+        .await
+        .unwrap();
+    controller.pause().await.unwrap();
+    controller.seek_to(14_000_000).await.unwrap();
+
+    let evaluator = DriftEvaluator::new(clock, controller.clone(), 50_000);
+
+    // Paused anchor for a DIFFERENT track must NOT seek local player's position
+    let anchor_b_paused = SyncAnchor {
+        reference_time: 1_000_000,
+        media_position_us: 20_000_000,
+        playback_rate: 1.0,
+        is_playing: false,
+        track_title: Some("Song B".into()),
+    };
+    let action_diff = evaluator
+        .evaluate_and_reconcile(&anchor_b_paused)
+        .await
+        .unwrap();
+    assert!(matches!(action_diff, DriftAction::InSync { .. }));
+    assert_eq!(
+        controller.get_playback_state().await.unwrap().position_us,
+        14_000_000
+    );
+
+    // Paused anchor for the SAME track with >200ms drift aligns position
+    let anchor_a_paused = SyncAnchor {
+        reference_time: 2_000_000,
+        media_position_us: 10_500_000,
+        playback_rate: 1.0,
+        is_playing: false,
+        track_title: Some("Song A".into()),
+    };
+    let _ = evaluator
+        .evaluate_and_reconcile(&anchor_a_paused)
+        .await
+        .unwrap();
+    assert_eq!(
+        controller.get_playback_state().await.unwrap().position_us,
+        10_500_000
+    );
 }

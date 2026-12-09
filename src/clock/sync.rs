@@ -112,6 +112,12 @@ impl ClockSync {
         self.offset_us.store(offset, Ordering::Release);
     }
 
+    pub fn reset_sync(&self) {
+        self.offset_us.store(0, Ordering::Release);
+        self.residual_offset_us.store(0, Ordering::Release);
+        self.is_synchronized.store(false, Ordering::Release);
+    }
+
     pub fn network_stats(&self) -> NetworkStats {
         *self.network_stats.read().unwrap()
     }

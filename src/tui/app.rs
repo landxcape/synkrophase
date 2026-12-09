@@ -45,6 +45,7 @@ pub enum AppEvent {
     NetworkUpdate(NetworkStats),
     PlaybackUpdate(PlaybackState),
     PeerListUpdate(Vec<PeerInfo>),
+    RoleUpdate(Role),
 }
 
 pub struct TuiApp {
@@ -68,6 +69,7 @@ pub struct TuiApp {
     pub invitation: Option<crate::session::invitation::RoomInvitation>,
 
     pub log_scroll_offset: usize,
+    pub log_viewport_height: std::sync::atomic::AtomicUsize,
     pub session: Option<Arc<SessionState>>,
     pub controller: Option<Arc<dyn MediaController>>,
     pub is_attached: bool,
@@ -103,6 +105,7 @@ impl TuiApp {
                 text: "Session started. Ready.".to_string(),
             }],
             log_scroll_offset: 0,
+            log_viewport_height: std::sync::atomic::AtomicUsize::new(0),
             input_mode: InputMode::Normal,
             input_buffer: String::new(),
             show_help: false,
@@ -141,6 +144,7 @@ impl TuiApp {
                 text: "Attached to Synkrophase daemon. Ready.".to_string(),
             }],
             log_scroll_offset: 0,
+            log_viewport_height: std::sync::atomic::AtomicUsize::new(0),
             input_mode: InputMode::Normal,
             input_buffer: String::new(),
             show_help: false,
@@ -166,18 +170,29 @@ impl TuiApp {
         });
         if self.log_scroll_offset > 0 {
             // Keep viewing position stable when new messages arrive while scrolling history
-            self.log_scroll_offset =
-                (self.log_scroll_offset + 1).min(self.logs.len().saturating_sub(1));
+            self.log_scroll_offset = (self.log_scroll_offset + 1).min(self.max_log_scroll());
+        }
+    }
+
+    pub fn max_log_scroll(&self) -> usize {
+        let vp = self
+            .log_viewport_height
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if vp == 0 {
+            self.logs.len().saturating_sub(1)
+        } else {
+            self.logs.len().saturating_sub(vp)
         }
     }
 
     pub fn scroll_logs_up(&mut self, lines: usize) {
-        let max_scroll = self.logs.len().saturating_sub(1);
+        let max_scroll = self.max_log_scroll();
         self.log_scroll_offset = (self.log_scroll_offset + lines).min(max_scroll);
     }
 
     pub fn scroll_logs_down(&mut self, lines: usize) {
-        self.log_scroll_offset = self.log_scroll_offset.saturating_sub(lines);
+        let max_scroll = self.max_log_scroll();
+        self.log_scroll_offset = self.log_scroll_offset.min(max_scroll).saturating_sub(lines);
     }
 
     pub fn reset_log_scroll(&mut self) {
@@ -294,6 +309,8 @@ mod tests {
             clock_offset_us: 0,
             last_seen: 0,
             role: Role::Listener,
+            session_addr: None,
+            clock_port: 5870,
         }];
         app.update_peer_list(peers);
         assert_eq!(app.role, Role::Listener);
@@ -313,6 +330,8 @@ mod tests {
             clock_offset_us: 0,
             last_seen: 0,
             role: Role::Moderator,
+            session_addr: None,
+            clock_port: 5870,
         }];
         app.update_peer_list(peers);
         assert_eq!(app.role, Role::Moderator);
@@ -332,6 +351,8 @@ mod tests {
             clock_offset_us: 0,
             last_seen: 0,
             role: Role::Leader,
+            session_addr: None,
+            clock_port: 5870,
         }];
         app.update_peer_list(peers);
         assert_eq!(app.role, Role::Leader);

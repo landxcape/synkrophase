@@ -86,7 +86,9 @@ impl IpcServer {
                     data: serde_json::to_value(peers).unwrap_or_default(),
                 });
             }
-            crate::tui::AppEvent::Tick | crate::tui::AppEvent::Key(_) => {}
+            crate::tui::AppEvent::Tick
+            | crate::tui::AppEvent::Key(_)
+            | crate::tui::AppEvent::RoleUpdate(_) => {}
         }
     }
 
@@ -231,12 +233,22 @@ impl IpcServer {
                         None => std::future::pending().await,
                     }
                 } => {
-                    if let Ok(event) = event_res {
-                        let mut out = serde_json::to_string(&event).unwrap_or_default();
-                        out.push('\n');
-                        if writer.write_all(out.as_bytes()).await.is_err() {
-                            break;
+                    match event_res {
+                        Ok(event) => {
+                            let mut out = serde_json::to_string(&event).unwrap_or_default();
+                            out.push('\n');
+                            if writer.write_all(out.as_bytes()).await.is_err() {
+                                break;
+                            }
                         }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::debug!(
+                                skipped,
+                                "IPC event subscriber lagged; skipping stale events"
+                            );
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
             }
@@ -367,11 +379,15 @@ impl IpcServer {
             }
             "transfer" => {
                 let Some(target_str) = req.params.get("target").and_then(|v| v.as_str()) else {
-                    return IpcResponse::err(req.id, 400, "Missing 'target' UUID parameter");
+                    return IpcResponse::err(
+                        req.id,
+                        400,
+                        "Missing 'target' UUID or peer name parameter",
+                    );
                 };
-                let target_uuid = match Uuid::parse_str(target_str) {
+                let target_uuid = match self.resolve_target_uuid(target_str) {
                     Ok(u) => u,
-                    Err(e) => return IpcResponse::err(req.id, 400, format!("Invalid UUID: {e}")),
+                    Err(msg) => return IpcResponse::err(req.id, 400, msg),
                 };
                 if let Err(e) = self
                     .engine
@@ -387,18 +403,19 @@ impl IpcServer {
                 let (Some(target_str), Some(role_str)) = (target_str, role_str) else {
                     return IpcResponse::err(req.id, 400, "Missing 'target' or 'role' parameters");
                 };
-                let target_uuid = match Uuid::parse_str(target_str) {
+                let target_uuid = match self.resolve_target_uuid(target_str) {
                     Ok(u) => u,
-                    Err(e) => return IpcResponse::err(req.id, 400, format!("Invalid UUID: {e}")),
+                    Err(msg) => return IpcResponse::err(req.id, 400, msg),
                 };
                 let new_role = match role_str.to_lowercase().as_str() {
+                    "leader" => Role::Leader,
                     "moderator" => Role::Moderator,
                     "listener" => Role::Listener,
                     _ => {
                         return IpcResponse::err(
                             req.id,
                             400,
-                            "Role must be 'Moderator' or 'Listener'",
+                            "Role must be 'Leader', 'Moderator', or 'Listener'",
                         );
                     }
                 };
@@ -411,32 +428,48 @@ impl IpcServer {
                 IpcResponse::ok(req.id, serde_json::json!({"success": true}))
             }
             "invite" | "share" => {
-                let room_code = self.engine.session().room_code().to_string();
-                let is_leader = self.engine.session().is_leader();
+                let session = self.engine.session();
+                let room_code = session.room_code().to_string();
+                let is_leader = session.is_leader();
+                let bound_port = self
+                    .engine
+                    .socket()
+                    .local_addr()
+                    .map(|a| a.port())
+                    .unwrap_or(0);
                 let leader_addr = if is_leader {
-                    if let Ok(ip) = local_ip_address::local_ip() {
-                        format!(
-                            "{ip}:{}",
-                            self.engine
-                                .socket()
-                                .local_addr()
-                                .map(|a| a.port())
-                                .unwrap_or(0)
-                        )
-                    } else {
-                        "127.0.0.1".to_string()
-                    }
-                } else if let Some(addr) = self.engine.leader_addr() {
+                    let ip = local_ip_address::local_ip()
+                        .ok()
+                        .and_then(|ip| match ip {
+                            std::net::IpAddr::V4(v4) if !v4.is_loopback() => Some(ip),
+                            _ => None,
+                        })
+                        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+                    format!("{ip}:{bound_port}")
+                } else if let Some(addr) = self.engine.current_leader_addr() {
                     addr.to_string()
                 } else {
                     "unknown".to_string()
                 };
-                let join_command = format!("synkro join {room_code} --leader-addr {leader_addr}");
+                let clock_port = if is_leader {
+                    session.self_clock_port()
+                } else {
+                    session.leader_clock_port()
+                };
+                let mut join_command = if leader_addr == "unknown" {
+                    format!("synkro join {room_code}")
+                } else {
+                    format!("synkro join {room_code} --leader-addr {leader_addr}")
+                };
+                if clock_port != crate::cli::args::DEFAULT_CLOCK_PORT && clock_port > 0 {
+                    join_command.push_str(&format!(" --leader-clock-port {clock_port}"));
+                }
                 IpcResponse::ok(
                     req.id,
                     serde_json::json!({
                         "room_code": room_code,
                         "leader_addr": leader_addr,
+                        "clock_port": clock_port,
                         "join_command": join_command,
                     }),
                 )
@@ -447,6 +480,54 @@ impl IpcServer {
             }
             _ => IpcResponse::err(req.id, 404, format!("Unknown method '{}'", req.method)),
         }
+    }
+
+    fn resolve_target_uuid(&self, target_str: &str) -> std::result::Result<Uuid, String> {
+        let trimmed = target_str.trim();
+        if trimmed.is_empty() {
+            return Err("Target cannot be empty".to_string());
+        }
+        if let Ok(u) = Uuid::parse_str(trimmed) {
+            return Ok(u);
+        }
+
+        let query_lower = trimmed.to_lowercase();
+        let peers = self.engine.session().all_alive_peers();
+        let mut uuid_matches = Vec::new();
+        let mut exact_name_matches = Vec::new();
+        let mut prefix_name_matches = Vec::new();
+
+        for (id, entry) in peers {
+            if id.to_string().to_lowercase().starts_with(&query_lower) {
+                uuid_matches.push(id);
+            }
+            let name_lower = entry.info.name.to_lowercase();
+            if name_lower == query_lower {
+                exact_name_matches.push(id);
+            } else if name_lower.starts_with(&query_lower) {
+                prefix_name_matches.push(id);
+            }
+        }
+
+        let pick = |ids: Vec<Uuid>, label: &str| -> std::result::Result<Option<Uuid>, String> {
+            match ids.len() {
+                0 => Ok(None),
+                1 => Ok(Some(ids[0])),
+                _ => Err(format!("Ambiguous {label} match for '{trimmed}'")),
+            }
+        };
+
+        if let Some(id) = pick(uuid_matches, "UUID prefix")? {
+            return Ok(id);
+        }
+        if let Some(id) = pick(exact_name_matches, "peer name")? {
+            return Ok(id);
+        }
+        if let Some(id) = pick(prefix_name_matches, "peer name prefix")? {
+            return Ok(id);
+        }
+
+        Err(format!("No alive peer matching '{trimmed}'"))
     }
 
     async fn collect_status_snapshot(&self) -> DaemonStatusSnapshot {
@@ -477,8 +558,13 @@ impl IpcServer {
                 None
             }
         } else {
-            self.engine.leader_addr().map(|a| a.to_string())
+            self.engine.current_leader_addr().map(|a| a.to_string())
         };
+
+        let mut peers = session.peer_infos();
+        peers.push(session.self_info());
+        peers.sort_by_key(|p| p.device_id);
+        peers.dedup_by_key(|p| p.device_id);
 
         DaemonStatusSnapshot {
             room_code: session.room_code().to_string(),
@@ -496,7 +582,7 @@ impl IpcServer {
             clock_offset_us: session.clock_offset(),
             drift_offset_us,
             drift_status,
-            peers: session.peer_infos(),
+            peers,
         }
     }
 }

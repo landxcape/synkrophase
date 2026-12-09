@@ -268,7 +268,7 @@ synkro debug                   # Output raw session JSON status
 synkro share                   # Copy room join command to clipboard
 synkro chat "Starting now!"    # Post a message to the room chat
 synkro transfer <PEER>         # Hand off host to a peer name or UUID
-synkro role <PEER> <ROLE>      # Set role ('moderator' or 'listener')
+synkro role <PEER> <ROLE>      # Set role ('leader', 'moderator', or 'listener')
 ```
 
 ---
@@ -318,7 +318,7 @@ Synkrophase enforces role-based access control (RBAC) across all interfaces (TUI
 | :--- | :---: | :---: | :---: |
 | Play / Pause (CLI, TUI, or Native Player) | Yes | Yes | No |
 | Seek Timeline (CLI, TUI, or Native Player) | Yes | Yes | No |
-| Skip Next / Previous (CLI, TUI, or Native Player) | Yes | Yes | No |
+| Skip Next / Previous | Yes (CLI, TUI, or Player) | Yes (CLI, TUI, or GUI only) | No |
 | Sync Room Volume | Yes | Yes | No |
 | Send Chat Messages | Yes | Yes | Yes |
 | View Progress and Peer Offsets | Yes | Yes | Yes |
@@ -327,7 +327,7 @@ Synkrophase enforces role-based access control (RBAC) across all interfaces (TUI
 
 - The room creator starts as **Leader**.
 - The first peer to join is automatically granted **Moderator** status; subsequent peers join as **Listeners**.
-- Leaders can promote or demote members at any time using `synkro role <peer> <moderator|listener>`.
+- Leaders can transfer leadership or promote/demote members at any time using `synkro role <peer> <leader|moderator|listener>`.
 
 ---
 

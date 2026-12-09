@@ -21,6 +21,9 @@ pub async fn apply_repairs(report: &DoctorReport, paths: &DaemonPaths) -> Vec<St
                         "Removed stale IPC socket ({:?}) and reset PID file",
                         paths.socket_path
                     ));
+                } else if paths.pid_path.exists() {
+                    paths.clean_pid();
+                    repairs.push(format!("Removed stale PID file ({:?})", paths.pid_path));
                 }
             }
             "Daemon Environment" => {

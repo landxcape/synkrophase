@@ -74,7 +74,8 @@ impl IntentScheduler {
         if let Some(session) = &self.session {
             match intent.action {
                 PlaybackAction::Play => {
-                    session.expect_playback_state(Some(true), None);
+                    let expected_pos = (intent.position_us > 0).then_some(intent.position_us);
+                    session.expect_playback_state(Some(true), expected_pos);
                 }
                 PlaybackAction::Pause => {
                     session.expect_playback_state(Some(false), None);
@@ -115,12 +116,8 @@ impl IntentScheduler {
                 let local_pos = local_state.as_ref().map(|s| s.position_us).unwrap_or(0);
                 let delta = (local_pos - target_position).abs();
 
-                // Decouple seek from resume: only seek if position is specified and delta is outside deadband (300ms)
-                if target_position > 0 && delta > 300_000 {
-                    self.controller.seek_to(target_position).await?;
-                }
-                self.controller.play().await?;
-
+                // Register expectations before async seek/play IPC calls so concurrent polling
+                // during OS controller execution cannot echo a spurious Seek or Play.
                 if let Some(session) = &self.session {
                     if target_position > 0 && delta > 300_000 {
                         session.expect_playback_state(Some(true), Some(target_position));
@@ -128,6 +125,12 @@ impl IntentScheduler {
                         session.expect_playback_state(Some(true), None);
                     }
                 }
+
+                // Decouple seek from resume: only seek if position is specified and delta is outside deadband (300ms)
+                if target_position > 0 && delta > 300_000 {
+                    self.controller.seek_to(target_position).await?;
+                }
+                self.controller.play().await?;
             }
             PlaybackAction::Pause => {
                 self.controller.pause().await?;
@@ -174,8 +177,9 @@ impl IntentScheduler {
         let fire_ref_time = target_ref_time.saturating_sub(actuation_delay_us);
 
         // Check if follower is already playing this exact track
-        let already_playing = if let Ok(state) = self.controller.get_playback_state().await
-            && let Some(meta) = state.metadata
+        let initial_state = self.controller.get_playback_state().await.ok();
+        let already_playing = if let Some(ref state) = initial_state
+            && let Some(ref meta) = state.metadata
         {
             let target_title = track.title.to_lowercase();
             let current_title = meta.title.to_lowercase();
@@ -187,16 +191,27 @@ impl IntentScheduler {
         };
 
         if already_playing {
-            // Already playing this song: only reconcile/seek timeline position
-            if now > target_ref_time {
-                let overshoot_us = (now - target_ref_time) as i64;
-                self.controller.seek_to(overshoot_us).await?;
+            // Already playing this song: reconcile/seek timeline position only when out of deadband
+            let target_pos = if now > target_ref_time {
+                (now - target_ref_time) as i64
             } else {
-                // If scheduled in the future, wait until deadline to align to track start
                 if fire_ref_time > now {
                     self.tracer.wait_until_deadline(fire_ref_time).await;
                 }
-                self.controller.seek_to(0).await?;
+                let post_wait_now = self.clock.reference_now();
+                post_wait_now.saturating_sub(target_ref_time) as i64
+            };
+            let current_pos = self
+                .controller
+                .get_playback_state()
+                .await
+                .map(|s| s.position_us)
+                .unwrap_or_else(|_| initial_state.map(|s| s.position_us).unwrap_or(0));
+            if (current_pos - target_pos).abs() > 300_000 {
+                if let Some(session) = &self.session {
+                    session.expect_playback_state(None, Some(target_pos));
+                }
+                self.controller.seek_to(target_pos).await?;
             }
             return Ok(());
         }
@@ -204,13 +219,27 @@ impl IntentScheduler {
         if fire_ref_time > now {
             // Ahead of deadline: wait until deadline using synced PTP clock
             self.tracer.wait_until_deadline(fire_ref_time).await;
+            if let Some(session) = &self.session {
+                session.expect_playback_state(Some(true), Some(0));
+            }
             self.controller.load_track(track).await?;
         } else if now <= target_ref_time {
             // Right on time / within actuation window: fire immediately
+            if let Some(session) = &self.session {
+                session.expect_playback_state(Some(true), Some(0));
+            }
             self.controller.load_track(track).await?;
         } else {
             // Late / overshoot: load immediately and compensate position
             let overshoot_us = (now - target_ref_time) as i64;
+            if let Some(session) = &self.session {
+                let exp_pos = if overshoot_us > 100_000 {
+                    overshoot_us
+                } else {
+                    0
+                };
+                session.expect_playback_state(Some(true), Some(exp_pos));
+            }
             self.controller.load_track(track).await?;
             if overshoot_us > 100_000 {
                 // Seek to compensated track position if overshoot exceeds 100ms

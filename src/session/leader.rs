@@ -33,6 +33,8 @@ mod tests {
             clock_offset_us: 0,
             last_seen: 0,
             role: Role::Listener,
+            session_addr: None,
+            clock_port: 5870,
         };
         let info2 = PeerInfo {
             device_id: id2,
@@ -40,6 +42,8 @@ mod tests {
             clock_offset_us: 0,
             last_seen: 0,
             role: Role::Moderator,
+            session_addr: None,
+            clock_port: 5870,
         };
 
         // Moderator (id2) should win even though id1 is lower UUID
@@ -57,6 +61,8 @@ mod tests {
             clock_offset_us: 0,
             last_seen: 0,
             role: Role::Moderator,
+            session_addr: None,
+            clock_port: 5870,
         };
         let info2 = PeerInfo {
             device_id: id2,
@@ -64,6 +70,8 @@ mod tests {
             clock_offset_us: 0,
             last_seen: 0,
             role: Role::Moderator,
+            session_addr: None,
+            clock_port: 5870,
         };
 
         // Both are Moderators, lowest UUID (id1) wins

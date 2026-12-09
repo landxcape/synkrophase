@@ -119,6 +119,10 @@ pub struct PeerInfo {
     pub clock_offset_us: i64,
     pub last_seen: u64,
     pub role: Role,
+    #[serde(default)]
+    pub session_addr: Option<std::net::SocketAddr>,
+    #[serde(default)]
+    pub clock_port: u16,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
@@ -227,6 +231,8 @@ mod tests {
                     clock_offset_us: 42,
                     last_seen: 99,
                     role: Role::Listener,
+                    session_addr: Some("127.0.0.1:5871".parse().unwrap()),
+                    clock_port: 5870,
                 }],
                 queue_state: QueueState::default(),
                 assigned_role: Role::Listener,

@@ -4,11 +4,7 @@ use std::io::stdout;
 use std::time::Duration;
 
 #[cfg(unix)]
-use crossterm::{
-    event::{Event, EventStream},
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
-};
+use crossterm::event::{Event, EventStream};
 #[cfg(unix)]
 use futures::StreamExt;
 #[cfg(unix)]
@@ -146,11 +142,9 @@ pub async fn run_attached_tui(paths: DaemonPaths) -> Result<()> {
             status: snapshot.drift_status.clone(),
         };
 
-        // 4. Set up Crossterm terminal
-        enable_raw_mode()?;
-        let mut stdout_handle = stdout();
-        execute!(stdout_handle, EnterAlternateScreen)?;
-        let backend = CrosstermBackend::new(stdout_handle);
+        // 4. Set up Crossterm terminal (RAII guard restores terminal on error/panic)
+        let terminal_guard = crate::tui::TerminalGuard::enter()?;
+        let backend = CrosstermBackend::new(stdout());
         let mut terminal = Terminal::new(backend)?;
 
         let tui_backend = IpcBackend::with_paths(paths.clone());
@@ -217,6 +211,11 @@ pub async fn run_attached_tui(paths: DaemonPaths) -> Result<()> {
                             {
                                 let _ = event_tx_stream.send(AppEvent::PeerListUpdate(peers));
                             }
+                            if let Some(role_val) = ev.data.get("role")
+                                && let Ok(role) = serde_json::from_value::<Role>(role_val.clone())
+                            {
+                                let _ = event_tx_stream.send(AppEvent::RoleUpdate(role));
+                            }
                         }
                         _ => {}
                     }
@@ -259,7 +258,11 @@ pub async fn run_attached_tui(paths: DaemonPaths) -> Result<()> {
                         }
                     }
                     AppEvent::Key(key) => {
-                        crate::tui::event::handle_key_event(&mut app, key, &tui_backend).await?;
+                        if let Err(e) =
+                            crate::tui::event::handle_key_event(&mut app, key, &tui_backend).await
+                        {
+                            app.add_log("Error".to_string(), e.to_string());
+                        }
                     }
                     AppEvent::Log { source, text } => {
                         app.add_log(source, text);
@@ -278,6 +281,16 @@ pub async fn run_attached_tui(paths: DaemonPaths) -> Result<()> {
                     AppEvent::PeerListUpdate(peers) => {
                         app.update_peer_list(peers);
                     }
+                    AppEvent::RoleUpdate(role) => {
+                        if app.role != role {
+                            app.add_log(
+                                "System".to_string(),
+                                format!("Role updated: {:?} -> {:?}", app.role, role),
+                            );
+                            app.role = role;
+                            app.is_leader = matches!(role, Role::Leader);
+                        }
+                    }
                 }
             }
         }
@@ -287,9 +300,7 @@ pub async fn run_attached_tui(paths: DaemonPaths) -> Result<()> {
         key_task.abort();
         tick_task.abort();
 
-        disable_raw_mode()?;
-        execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-        terminal.show_cursor()?;
+        terminal_guard.finish()?;
 
         let pid_str = paths
             .read_pid()

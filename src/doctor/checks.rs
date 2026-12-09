@@ -229,13 +229,51 @@ pub async fn check_ports(daemon_running: bool) -> Vec<DiagnosticCheck> {
 pub async fn check_multicast() -> DiagnosticCheck {
     match UdpSocket::bind("0.0.0.0:0").await {
         Ok(socket) => {
-            let loopback_ok = socket.set_multicast_loop_v4(true).is_ok();
-            if loopback_ok {
+            let mut mcast_addr =
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 251), 0));
+            if let Ok(local) = socket.local_addr() {
+                mcast_addr.set_port(local.port());
+            }
+            let setup_ok = socket.set_multicast_loop_v4(true).is_ok()
+                && socket
+                    .join_multicast_v4(Ipv4Addr::new(224, 0, 0, 251), Ipv4Addr::UNSPECIFIED)
+                    .is_ok();
+            if !setup_ok {
+                return DiagnosticCheck {
+                    name: "Multicast Discovery".to_string(),
+                    category: "Local Multicast & Discovery".to_string(),
+                    status: CheckStatus::Warning,
+                    message: "Multicast group join/loopback could not be configured".to_string(),
+                    details: None,
+                    remediation: Some(
+                        "If router blocks mDNS/multicast, bypass with '--leader-addr <IP:PORT>'"
+                            .to_string(),
+                    ),
+                    is_fixable: false,
+                };
+            }
+
+            const PROBE: &[u8] = b"SYNKRO_MCAST_PROBE";
+            let probe_ok = if socket.send_to(PROBE, mcast_addr).await.is_ok() {
+                let mut buf = [0u8; 64];
+                matches!(
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        socket.recv_from(&mut buf),
+                    )
+                    .await,
+                    Ok(Ok((len, _))) if &buf[..len] == PROBE
+                )
+            } else {
+                false
+            };
+
+            if probe_ok {
                 DiagnosticCheck {
                     name: "Multicast Discovery".to_string(),
                     category: "Local Multicast & Discovery".to_string(),
                     status: CheckStatus::Passed,
-                    message: "mDNS multicast loopback operational (224.0.0.251:5353)".to_string(),
+                    message: "mDNS multicast loopback probe succeeded (224.0.0.251)".to_string(),
                     details: None,
                     remediation: None,
                     is_fixable: false,
@@ -245,7 +283,9 @@ pub async fn check_multicast() -> DiagnosticCheck {
                     name: "Multicast Discovery".to_string(),
                     category: "Local Multicast & Discovery".to_string(),
                     status: CheckStatus::Warning,
-                    message: "Multicast loopback could not be configured".to_string(),
+                    message:
+                        "Multicast loopback probe did not receive packet (blocked or filtered)"
+                            .to_string(),
                     details: None,
                     remediation: Some(
                         "If router blocks mDNS/multicast, bypass with '--leader-addr <IP:PORT>'"
@@ -292,14 +332,40 @@ pub async fn check_daemon_and_ipc(paths: &DaemonPaths) -> DiagnosticCheck {
             .flatten()
             .map(|p| format!("PID {p}"))
             .unwrap_or_else(|| "active".to_string());
-        DiagnosticCheck {
-            name: "Background Daemon".to_string(),
-            category: "Background Daemon & IPC".to_string(),
-            status: CheckStatus::Passed,
-            message: format!("Running ({pid_str})"),
-            details: Some(format!("Socket: {:?}", paths.socket_path)),
-            remediation: None,
-            is_fixable: false,
+        #[cfg(unix)]
+        let ipc_responsive = matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                tokio::net::UnixStream::connect(&paths.socket_path),
+            )
+            .await,
+            Ok(Ok(_))
+        );
+        #[cfg(not(unix))]
+        let ipc_responsive = socket_exists;
+
+        if ipc_responsive {
+            DiagnosticCheck {
+                name: "Background Daemon".to_string(),
+                category: "Background Daemon & IPC".to_string(),
+                status: CheckStatus::Passed,
+                message: format!("Running ({pid_str})"),
+                details: Some(format!("Socket: {:?}", paths.socket_path)),
+                remediation: None,
+                is_fixable: false,
+            }
+        } else {
+            DiagnosticCheck {
+                name: "Background Daemon".to_string(),
+                category: "Background Daemon & IPC".to_string(),
+                status: CheckStatus::Warning,
+                message: format!("Running ({pid_str}), but IPC socket is unresponsive"),
+                details: Some(format!("Socket: {:?}", paths.socket_path)),
+                remediation: Some(
+                    "Restart daemon with 'synkro daemon stop && synkro daemon start'".to_string(),
+                ),
+                is_fixable: false,
+            }
         }
     } else if socket_exists {
         DiagnosticCheck {
@@ -309,6 +375,16 @@ pub async fn check_daemon_and_ipc(paths: &DaemonPaths) -> DiagnosticCheck {
             message: "Stale socket file detected (daemon not running)".to_string(),
             details: Some(format!("Path: {:?}", paths.socket_path)),
             remediation: Some("Run 'synkro doctor --fix' to remove orphaned socket".to_string()),
+            is_fixable: true,
+        }
+    } else if paths.pid_path.exists() {
+        DiagnosticCheck {
+            name: "IPC Socket".to_string(),
+            category: "Background Daemon & IPC".to_string(),
+            status: CheckStatus::Warning,
+            message: "Stale PID file detected (daemon not running)".to_string(),
+            details: Some(format!("Path: {:?}", paths.pid_path)),
+            remediation: Some("Run 'synkro doctor --fix' to remove stale PID file".to_string()),
             is_fixable: true,
         }
     } else {

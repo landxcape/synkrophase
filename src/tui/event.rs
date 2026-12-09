@@ -165,8 +165,10 @@ async fn handle_slash_command(app: &mut TuiApp, cmd: &str, backend: &dyn TuiBack
             backend.send_playback_action(PlaybackAction::Pause).await?;
         }
         "seek" => {
-            if parts.len() > 1
-                && let Ok(sec) = parts[1].parse::<f64>()
+            if let Some(arg) = parts.get(1)
+                && let Ok(sec) = arg.parse::<f64>()
+                && sec.is_finite()
+                && sec >= 0.0
             {
                 let pos_us = (sec * 1_000_000.0) as i64;
                 backend
@@ -174,6 +176,11 @@ async fn handle_slash_command(app: &mut TuiApp, cmd: &str, backend: &dyn TuiBack
                         target_position_us: pos_us,
                     })
                     .await?;
+            } else {
+                app.add_log(
+                    "Error".to_string(),
+                    "Usage: /seek <seconds> (non-negative finite number)".to_string(),
+                );
             }
         }
         "next" | "skip" => {
@@ -187,8 +194,17 @@ async fn handle_slash_command(app: &mut TuiApp, cmd: &str, backend: &dyn TuiBack
                 .await?;
         }
         "volume" | "vol" => {
-            let target_vol = if parts.len() > 1 {
-                parts[1].parse::<u8>().ok()
+            let target_vol = if let Some(arg) = parts.get(1) {
+                match arg.parse::<u8>() {
+                    Ok(v) if v <= 100 => Some(v),
+                    _ => {
+                        app.add_log(
+                            "Error".to_string(),
+                            "Usage: /vol [0-100] (omit value to match local volume)".to_string(),
+                        );
+                        return Ok(());
+                    }
+                }
             } else {
                 None
             };

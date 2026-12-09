@@ -27,15 +27,15 @@ impl Default for SyncConfig {
     fn default() -> Self {
         Self {
             clock_sample_count: 11,
-            clock_refresh_secs: 30,
+            clock_refresh_secs: 10,
             anchor_broadcast_secs: 1,
             heartbeat_interval_ms: 1_000,
             heartbeat_timeout_ms: 3_000,
-            zone1_threshold_ms: 5,
+            zone1_threshold_ms: 80,
             zone2_threshold_ms: 200,
             rate_fast: 1.01,
             rate_slow: 0.99,
-            sync_eval_interval_ms: 200,
+            sync_eval_interval_ms: 500,
         }
     }
 }

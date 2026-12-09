@@ -10,13 +10,14 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
 use tokio::net::UdpSocket;
 #[cfg(unix)]
 use tokio::net::UnixStream;
+#[cfg(unix)]
 use tokio::time::sleep;
 use uuid::Uuid;
 
 use crate::cli::args::{DEFAULT_CLOCK_PORT, DEFAULT_SESSION_PORT, DaemonCommands, DaemonRunMode};
 use crate::cli::handlers::common::{
-    create_media_controller, perform_join_handshake, resolve_join_target, run_heartbeat_loop,
-    run_role_manager_loop,
+    create_media_controller, perform_join_handshake, resolve_join_target_with_clock,
+    run_heartbeat_loop, run_role_manager_loop, spawn_drift_and_clock_tasks,
 };
 use crate::clock::sync::ClockSync;
 use crate::config::{DeviceConfig, SyncConfig};
@@ -40,6 +41,16 @@ pub async fn handle_daemon_command(
     device: DeviceConfig,
     sync_config: SyncConfig,
 ) -> Result<()> {
+    handle_daemon_command_with_options(cmd, device, sync_config, false, false).await
+}
+
+pub async fn handle_daemon_command_with_options(
+    cmd: DaemonCommands,
+    device: DeviceConfig,
+    sync_config: SyncConfig,
+    ephemeral: bool,
+    mock_controller: bool,
+) -> Result<()> {
     let paths = DaemonPaths::default_paths()?;
 
     match cmd {
@@ -57,7 +68,7 @@ pub async fn handle_daemon_command(
                 clock_port: DEFAULT_CLOCK_PORT,
                 session_port: DEFAULT_SESSION_PORT,
             });
-            start_daemon_background(mode, &paths, &device, no_copy)
+            start_daemon_background(mode, &paths, &device, no_copy, ephemeral, mock_controller)
         }
         DaemonCommands::Stop => stop_daemon(&paths).await,
         DaemonCommands::Attach => crate::tui::run_attached_tui(paths).await,
@@ -86,7 +97,7 @@ async fn run_daemon_foreground(
         "Starting Synkrophase daemon in foreground"
     );
 
-    let (engine, ipc_server, abort_handles) = match mode {
+    let setup_res = match mode {
         DaemonRunMode::Host {
             room_code,
             clock_port,
@@ -100,7 +111,7 @@ async fn run_daemon_foreground(
                 session_port,
                 paths.clone(),
             )
-            .await?
+            .await
         }
         DaemonRunMode::Join {
             room_code,
@@ -119,7 +130,16 @@ async fn run_daemon_foreground(
                 session_port,
                 paths.clone(),
             )
-            .await?
+            .await
+        }
+    };
+
+    let (engine, ipc_server, discovery_opt, abort_handles) = match setup_res {
+        Ok(res) => res,
+        Err(err) => {
+            paths.clean_pid();
+            paths.clean_socket();
+            return Err(err);
         }
     };
 
@@ -130,7 +150,9 @@ async fn run_daemon_foreground(
         })
     };
 
-    // Listen for OS signals (SIGINT, SIGTERM)
+    let shutdown_notify = engine.shutdown_handle();
+
+    // Listen for OS signals (SIGINT, SIGTERM) or IPC Shutdown command
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| SynkroError::Network(std::io::Error::other(e.to_string())))?;
@@ -138,6 +160,9 @@ async fn run_daemon_foreground(
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             tracing::info!("Received Ctrl+C / SIGINT, stopping daemon");
+        }
+        _ = shutdown_notify.notified() => {
+            tracing::info!("Received IPC shutdown request, stopping daemon");
         }
         _ = async {
             #[cfg(unix)]
@@ -153,6 +178,9 @@ async fn run_daemon_foreground(
         }
     }
 
+    if let Some(discovery) = discovery_opt {
+        let _ = discovery.unregister();
+    }
     ipc_task.abort();
     for h in abort_handles {
         h.abort();
@@ -170,6 +198,8 @@ fn start_daemon_background(
     paths: &DaemonPaths,
     device: &DeviceConfig,
     no_copy: bool,
+    ephemeral: bool,
+    mock_controller: bool,
 ) -> Result<()> {
     if paths.is_running() {
         println!(
@@ -180,10 +210,23 @@ fn start_daemon_background(
     }
 
     paths.ensure_dir_exists()?;
+    paths.clean_socket();
+    paths.clean_pid();
     let exe = std::env::current_exe().map_err(|e| SynkroError::Config(e.to_string()))?;
 
     let mut host_info = None;
-    let mut args = vec!["daemon".to_string(), "run".to_string()];
+    let mut args = vec!["--name".to_string(), device.name.clone()];
+    if ephemeral {
+        args.push("--ephemeral".to_string());
+    }
+    let mock_env = std::env::var("SYNKRO_MOCK_CONTROLLER")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if mock_controller || mock_env {
+        args.push("--mock-controller".to_string());
+    }
+    args.push("daemon".to_string());
+    args.push("run".to_string());
     match mode {
         DaemonRunMode::Host {
             room_code,
@@ -230,20 +273,36 @@ fn start_daemon_background(
         .append(true)
         .open(&paths.log_path)
         .map_err(|e| SynkroError::Config(format!("Could not open log file: {e}")))?;
+    let stdout_log = log_file
+        .try_clone()
+        .map_err(|e| SynkroError::Config(format!("Could not clone log file handle: {e}")))?;
 
-    let child = Command::new(exe)
+    let mut child = Command::new(exe)
         .args(&args)
         .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file.try_clone().unwrap()))
+        .stdout(Stdio::from(stdout_log))
         .stderr(Stdio::from(log_file))
         .spawn()
         .map_err(|e| SynkroError::Config(format!("Failed to spawn daemon process: {e}")))?;
 
-    // Verify socket readiness: poll for socket file up to 500ms
+    // Verify IPC readiness by polling child liveness and attempting a socket connect
     let start_wait = std::time::Instant::now();
     let mut socket_ready = false;
-    while start_wait.elapsed() < Duration::from_millis(500) {
-        if paths.socket_path.exists() {
+    while start_wait.elapsed() < Duration::from_millis(3500) {
+        if let Ok(Some(status)) = child.try_wait() {
+            let tail = read_log_tail(&paths.log_path, 15);
+            return Err(SynkroError::Config(if tail.is_empty() {
+                format!("Synkrophase daemon exited immediately ({status})")
+            } else {
+                format!("Synkrophase daemon exited immediately ({status}):\n{tail}")
+            }));
+        }
+        #[cfg(unix)]
+        let ready = paths.socket_path.exists()
+            && std::os::unix::net::UnixStream::connect(&paths.socket_path).is_ok();
+        #[cfg(not(unix))]
+        let ready = paths.socket_path.exists();
+        if ready {
             socket_ready = true;
             break;
         }
@@ -280,9 +339,21 @@ fn start_daemon_background(
     if socket_ready {
         println!("Socket: {:?} (Ready)", paths.socket_path);
     } else {
-        println!("Socket: {:?} (Initializing)", paths.socket_path);
+        println!(
+            "Socket: {:?} (Initializing — check {:?} if slow)",
+            paths.socket_path, paths.log_path
+        );
     }
     Ok(())
+}
+
+fn read_log_tail(path: &std::path::Path, max_lines: usize) -> String {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = contents.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n").trim().to_string()
 }
 
 async fn stop_daemon(paths: &DaemonPaths) -> Result<()> {
@@ -381,48 +452,63 @@ async fn status_daemon(paths: &DaemonPaths, json: bool) -> Result<()> {
 
         let (reader, _) = stream.into_split();
         let mut lines = TokioBufReader::new(reader).lines();
-        if let Some(line) = lines.next_line().await? {
-            let resp: IpcResponse = serde_json::from_str(&line)
-                .map_err(|e| SynkroError::Deserialization(e.to_string()))?;
-            if let Some(res) = resp.result {
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
-                } else {
-                    let snapshot: DaemonStatusSnapshot = serde_json::from_value(res)
-                        .map_err(|e| SynkroError::Deserialization(e.to_string()))?;
-                    println!("\n=== Synkrophase Daemon Status ===");
-                    println!("  Room Code:      {}", snapshot.room_code);
-                    println!("  Role:           {:?}", snapshot.role);
-                    println!("  Device Name:    {}", snapshot.device_name);
-                    println!(
-                        "  Is Playing:     {}",
-                        if snapshot.is_playing { "Yes" } else { "No" }
-                    );
-                    if let Some(title) = snapshot.track_title {
-                        let artist = snapshot.track_artist.unwrap_or_else(|| "Unknown".into());
-                        println!("  Track:          {} - {}", title, artist);
-                    }
-                    println!("  Position:       {:.2}s", snapshot.position_sec);
-                    println!(
-                        "  Clock Offset:   {:+0.2}ms",
-                        (snapshot.clock_offset_us as f64) / 1000.0
-                    );
-                    println!(
-                        "  Drift Status:   {} ({:+0.2}ms)",
-                        snapshot.drift_status,
-                        (snapshot.drift_offset_us as f64) / 1000.0
-                    );
-                    println!("  Peers Online:   {}", snapshot.peers.len());
-                    for peer in snapshot.peers {
-                        println!(
-                            "    - {} ({:?}) offset: {:+0.2}ms",
-                            peer.name,
-                            peer.role,
-                            (peer.clock_offset_us as f64) / 1000.0
-                        );
-                    }
-                    println!();
+        let line_res = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+            .await
+            .map_err(|_| {
+                SynkroError::Network(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Timed out waiting for daemon status response",
+                ))
+            })??;
+        let Some(line) = line_res else {
+            return Err(SynkroError::Network(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Daemon closed IPC connection before sending status",
+            )));
+        };
+        let resp: IpcResponse =
+            serde_json::from_str(&line).map_err(|e| SynkroError::Deserialization(e.to_string()))?;
+        if let Some(err) = resp.error {
+            return Err(SynkroError::PermissionDenied(err.message));
+        }
+        if let Some(res) = resp.result {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+            } else {
+                let snapshot: DaemonStatusSnapshot = serde_json::from_value(res)
+                    .map_err(|e| SynkroError::Deserialization(e.to_string()))?;
+                println!("\n=== Synkrophase Daemon Status ===");
+                println!("  Room Code:      {}", snapshot.room_code);
+                println!("  Role:           {:?}", snapshot.role);
+                println!("  Device Name:    {}", snapshot.device_name);
+                println!(
+                    "  Is Playing:     {}",
+                    if snapshot.is_playing { "Yes" } else { "No" }
+                );
+                if let Some(title) = snapshot.track_title {
+                    let artist = snapshot.track_artist.unwrap_or_else(|| "Unknown".into());
+                    println!("  Track:          {} - {}", title, artist);
                 }
+                println!("  Position:       {:.2}s", snapshot.position_sec);
+                println!(
+                    "  Clock Offset:   {:+0.2}ms",
+                    (snapshot.clock_offset_us as f64) / 1000.0
+                );
+                println!(
+                    "  Drift Status:   {} ({:+0.2}ms)",
+                    snapshot.drift_status,
+                    (snapshot.drift_offset_us as f64) / 1000.0
+                );
+                println!("  Peers Online:   {}", snapshot.peers.len());
+                for peer in snapshot.peers {
+                    println!(
+                        "    - {} ({:?}) offset: {:+0.2}ms",
+                        peer.name,
+                        peer.role,
+                        (peer.clock_offset_us as f64) / 1000.0
+                    );
+                }
+                println!();
             }
         }
 
@@ -505,6 +591,7 @@ async fn setup_host_daemon(
 ) -> Result<(
     Arc<SynkroEngine>,
     Arc<IpcServer>,
+    Option<Arc<Discovery>>,
     Vec<tokio::task::AbortHandle>,
 )> {
     let room = room_code
@@ -514,6 +601,10 @@ async fn setup_host_daemon(
         clock_port,
     )))
     .await?;
+    let local_clock_port = clock_socket
+        .local_addr()
+        .map(|a| a.port())
+        .unwrap_or(clock_port);
     let session_socket = Arc::new({
         let s = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(
             Ipv4Addr::UNSPECIFIED,
@@ -523,6 +614,12 @@ async fn setup_host_daemon(
         s.set_broadcast(true)?;
         s
     });
+    let bound_session_port = session_socket
+        .local_addr()
+        .map(|a| a.port())
+        .unwrap_or(session_port);
+    let local_ip =
+        local_ip_address::local_ip().unwrap_or(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
 
     let clock = Arc::new(ClockSync::new(
         clock_socket,
@@ -534,10 +631,20 @@ async fn setup_host_daemon(
         device.device_id,
         device.name.clone(),
     ));
+    session.set_local_endpoints(
+        Some(SocketAddr::new(local_ip, bound_session_port)),
+        local_clock_port,
+    );
     let controller = create_media_controller();
     let scheduler = Arc::new(IntentScheduler::with_session(
         Arc::clone(&clock) as _,
         Arc::clone(&controller),
+        Arc::clone(&session),
+    ));
+    let drift_evaluator = Arc::new(DriftEvaluator::with_session(
+        Arc::clone(&clock) as _,
+        Arc::clone(&controller),
+        sync_config.zone1_threshold_ms * 1000,
         Arc::clone(&session),
     ));
     let playback: Arc<dyn crate::sync::controller::PlaybackControl> =
@@ -555,7 +662,12 @@ async fn setup_host_daemon(
     );
 
     let discovery = Arc::new(Discovery::new()?);
-    let _ = discovery.register_session(&room, device.device_id, session_port);
+    let _ = discovery.register_session_with_clock_port(
+        &room,
+        device.device_id,
+        bound_session_port,
+        local_clock_port,
+    );
 
     let clock_task = tokio::spawn({
         let c = Arc::clone(&clock);
@@ -584,27 +696,38 @@ async fn setup_host_daemon(
         let sock = Arc::clone(&session_socket);
         let id = device.device_id;
         let cfg = sync_config.clone();
-        async move { run_role_manager_loop(sess, sock, id, cfg).await }
+        let clk = Arc::clone(&clock);
+        async move { run_role_manager_loop(sess, sock, id, cfg, Some(clk)).await }
     });
+
+    let mut abort_handles = spawn_drift_and_clock_tasks(
+        Arc::clone(&session),
+        Arc::clone(&clock),
+        Arc::clone(&drift_evaluator),
+        &sync_config,
+        event_tx.clone(),
+    );
 
     let runtime = SessionMessageRuntime::new(Arc::clone(&session), device.name.clone())
         .with_event_tx(event_tx.clone())
+        .with_playback(Arc::clone(&playback))
         .with_controller(Arc::clone(&controller))
         .with_clock(Arc::clone(&clock))
-        .with_scheduler(Arc::clone(&scheduler));
+        .with_scheduler(Arc::clone(&scheduler))
+        .with_drift_evaluator(Arc::clone(&drift_evaluator));
 
     let recv_task = tokio::spawn({
         let sock = Arc::clone(&session_socket);
         async move { runtime.run_receive_loop(sock).await }
     });
 
-    let abort_handles = vec![
+    abort_handles.extend([
         clock_task.abort_handle(),
         broadcast_task.abort_handle(),
         heartbeat_task.abort_handle(),
         role_task.abort_handle(),
         recv_task.abort_handle(),
-    ];
+    ]);
 
     let (engine, mut command_rx) = SynkroEngine::new(
         Arc::clone(&session),
@@ -618,30 +741,41 @@ async fn setup_host_daemon(
     );
     let engine = Arc::new(engine);
 
+    let zero_touch_monitor = FollowerZeroTouchMonitor::new(Arc::clone(&engine));
+    let zero_touch_task = tokio::spawn(async move {
+        let _ = zero_touch_monitor.run_monitor_loop().await;
+    });
+
     // Command receiver loop
-    {
+    let cmd_task = {
         let eng = Arc::clone(&engine);
         tokio::spawn(async move {
             while let Some(cmd) = command_rx.recv().await {
                 let _ = eng.execute_command(cmd).await;
             }
-        });
-    }
+        })
+    };
 
     let (ipc_server, _) = IpcServer::new(paths, Arc::clone(&engine));
     let ipc_server = Arc::new(ipc_server);
 
     // Event forwarder to IPC
-    {
+    let fwd_task = {
         let srv = Arc::clone(&ipc_server);
         tokio::spawn(async move {
             while let Some(event) = event_rx.recv().await {
                 srv.broadcast_app_event(&event);
             }
-        });
-    }
+        })
+    };
 
-    Ok((engine, ipc_server, abort_handles))
+    abort_handles.extend([
+        zero_touch_task.abort_handle(),
+        cmd_task.abort_handle(),
+        fwd_task.abort_handle(),
+    ]);
+
+    Ok((engine, ipc_server, Some(discovery), abort_handles))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -657,13 +791,19 @@ async fn setup_join_daemon(
 ) -> Result<(
     Arc<SynkroEngine>,
     Arc<IpcServer>,
+    Option<Arc<Discovery>>,
     Vec<tokio::task::AbortHandle>,
 )> {
-    let (resolved_leader_addr, resolved_leader_id) =
-        resolve_join_target(&room_code, leader_addr, leader_id)?;
+    let (resolved_leader_addr, resolved_leader_id, discovered_clock_port) =
+        resolve_join_target_with_clock(&room_code, leader_addr, leader_id)?;
+    let effective_leader_clock_port = discovered_clock_port.unwrap_or(leader_clock_port);
 
     let clock_socket =
         UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))).await?;
+    let local_clock_port = clock_socket
+        .local_addr()
+        .map(|a| a.port())
+        .unwrap_or(DEFAULT_CLOCK_PORT);
     let clock = Arc::new(ClockSync::new(
         clock_socket,
         sync_config.clone(),
@@ -682,13 +822,15 @@ async fn setup_join_daemon(
             clock_offset_us: 0,
             last_seen: 0,
             role: Role::Leader,
+            session_addr: Some(resolved_leader_addr),
+            clock_port: effective_leader_clock_port,
         }],
         QueueState::default(),
     ));
 
-    let leader_clock_addr = SocketAddr::new(resolved_leader_addr.ip(), leader_clock_port);
-    if let Ok(offset) = clock.measure_offset(leader_clock_addr).await {
-        session.set_clock_offset(offset);
+    let leader_clock_addr = SocketAddr::new(resolved_leader_addr.ip(), effective_leader_clock_port);
+    if clock.measure_offset(leader_clock_addr).await.is_ok() {
+        session.set_clock_offset(clock.residual_offset());
     }
 
     let session_socket = Arc::new({
@@ -700,6 +842,16 @@ async fn setup_join_daemon(
         s.set_broadcast(true)?;
         s
     });
+    let bound_session_port = session_socket
+        .local_addr()
+        .map(|a| a.port())
+        .unwrap_or(session_port);
+    let local_ip =
+        local_ip_address::local_ip().unwrap_or(std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+    session.set_local_endpoints(
+        Some(SocketAddr::new(local_ip, bound_session_port)),
+        local_clock_port,
+    );
 
     let controller = create_media_controller();
     let scheduler = Arc::new(IntentScheduler::with_session(
@@ -710,9 +862,11 @@ async fn setup_join_daemon(
     let drift_evaluator = Arc::new(DriftEvaluator::with_session(
         Arc::clone(&clock) as _,
         Arc::clone(&controller),
-        50_000,
+        sync_config.zone1_threshold_ms * 1000,
         Arc::clone(&session),
     ));
+    let playback: Arc<dyn crate::sync::controller::PlaybackControl> =
+        Arc::new(crate::sync::controller::NoopPlaybackControl::default());
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let clock_task = tokio::spawn({
@@ -720,35 +874,30 @@ async fn setup_join_daemon(
         async move { c.run_responder().await }
     });
 
-    let drift_task = tokio::spawn({
-        let eval = Arc::clone(&drift_evaluator);
-        let sess = Arc::clone(&session);
-        let notify = eval.notify_handle();
-        async move {
-            loop {
-                tokio::select! {
-                    _ = sleep(Duration::from_millis(1000)) => {}
-                    _ = notify.notified() => {}
-                }
-                if let Some(anchor) = sess.latest_sync_anchor() {
-                    let _ = eval.evaluate_and_reconcile(&anchor).await;
-                }
-            }
-        }
+    let broadcaster = Arc::new(
+        LeaderAnchorBroadcaster::new(
+            Arc::clone(&session),
+            Arc::clone(&clock),
+            Arc::clone(&playback),
+            sync_config.clone(),
+        )
+        .with_controller(Arc::clone(&controller)),
+    );
+
+    let broadcast_task = tokio::spawn({
+        let b = Arc::clone(&broadcaster);
+        let s = Arc::clone(&session_socket);
+        let id = device.device_id;
+        async move { b.run_broadcast_loop(s, id).await }
     });
 
-    let clock_refresh_task = tokio::spawn({
-        let clk = Arc::clone(&clock);
-        let sess = Arc::clone(&session);
-        async move {
-            loop {
-                sleep(Duration::from_secs(10)).await;
-                if let Ok(_offset) = clk.measure_offset(leader_clock_addr).await {
-                    sess.set_clock_offset(clk.residual_offset());
-                }
-            }
-        }
-    });
+    let mut abort_handles = spawn_drift_and_clock_tasks(
+        Arc::clone(&session),
+        Arc::clone(&clock),
+        Arc::clone(&drift_evaluator),
+        &sync_config,
+        event_tx.clone(),
+    );
 
     let heartbeat_task = tokio::spawn({
         let sess = Arc::clone(&session);
@@ -776,11 +925,13 @@ async fn setup_join_daemon(
         let sock = Arc::clone(&session_socket);
         let id = device.device_id;
         let cfg = sync_config.clone();
-        async move { run_role_manager_loop(sess, sock, id, cfg).await }
+        let clk = Arc::clone(&clock);
+        async move { run_role_manager_loop(sess, sock, id, cfg, Some(clk)).await }
     });
 
     let runtime = SessionMessageRuntime::new(Arc::clone(&session), device.name.clone())
         .with_event_tx(event_tx.clone())
+        .with_playback(Arc::clone(&playback))
         .with_controller(Arc::clone(&controller))
         .with_clock(Arc::clone(&clock))
         .with_scheduler(Arc::clone(&scheduler))
@@ -791,14 +942,13 @@ async fn setup_join_daemon(
         async move { runtime.run_receive_loop(sock).await }
     });
 
-    let abort_handles = vec![
+    abort_handles.extend([
         clock_task.abort_handle(),
-        drift_task.abort_handle(),
-        clock_refresh_task.abort_handle(),
+        broadcast_task.abort_handle(),
         heartbeat_task.abort_handle(),
         role_task.abort_handle(),
         recv_task.abort_handle(),
-    ];
+    ]);
 
     if let Err(err) = perform_join_handshake(
         &session_socket,
@@ -831,18 +981,18 @@ async fn setup_join_daemon(
     let engine = Arc::new(engine);
 
     // Command receiver loop
-    {
+    let cmd_task = {
         let eng = Arc::clone(&engine);
         tokio::spawn(async move {
             while let Some(cmd) = command_rx.recv().await {
                 let _ = eng.execute_command(cmd).await;
             }
-        });
-    }
+        })
+    };
 
     // Follower zero-touch monitor for Moderator local player changes
     let zero_touch_monitor = FollowerZeroTouchMonitor::new(Arc::clone(&engine));
-    tokio::spawn(async move {
+    let zero_touch_task = tokio::spawn(async move {
         let _ = zero_touch_monitor.run_monitor_loop().await;
     });
 
@@ -850,14 +1000,20 @@ async fn setup_join_daemon(
     let ipc_server = Arc::new(ipc_server);
 
     // Event forwarder to IPC
-    {
+    let fwd_task = {
         let srv = Arc::clone(&ipc_server);
         tokio::spawn(async move {
             while let Some(event) = event_rx.recv().await {
                 srv.broadcast_app_event(&event);
             }
-        });
-    }
+        })
+    };
 
-    Ok((engine, ipc_server, abort_handles))
+    abort_handles.extend([
+        cmd_task.abort_handle(),
+        zero_touch_task.abort_handle(),
+        fwd_task.abort_handle(),
+    ]);
+
+    Ok((engine, ipc_server, None, abort_handles))
 }

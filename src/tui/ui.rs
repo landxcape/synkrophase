@@ -406,6 +406,8 @@ fn render_middle_panel(frame: &mut Frame, app: &TuiApp, area: ratatui::layout::R
 
     // Right Panel: Activity Log & Chat (Chronological with scrollback and auto-scroll)
     let available_height = middle_layout[1].height.saturating_sub(2) as usize;
+    app.log_viewport_height
+        .store(available_height, std::sync::atomic::Ordering::Relaxed);
     let total_logs = app.logs.len();
     let (visible_logs, clamped_offset) = if available_height > 0 && total_logs > available_height {
         let max_scroll = total_logs.saturating_sub(available_height);

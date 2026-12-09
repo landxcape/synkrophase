@@ -80,6 +80,22 @@ fn extract_track_id(val: &Value<'_>) -> Option<String> {
     }
 }
 
+fn normalize_spotify_uri(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let id = if let Some(rest) = trimmed.strip_prefix("spotify:track:") {
+        rest.split(['?', '&', '/']).next().unwrap_or("")
+    } else {
+        let rest = trimmed
+            .strip_prefix("https://open.spotify.com/track/")
+            .or_else(|| trimmed.strip_prefix("http://open.spotify.com/track/"))?;
+        rest.split(['?', '&', '/', '#']).next().unwrap_or("")
+    };
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(format!("spotify:track:{id}"))
+}
+
 impl Default for LinuxMediaController {
     fn default() -> Self {
         Self::new()
@@ -399,10 +415,9 @@ impl MediaController for LinuxMediaController {
                     if let Some(key_str) = extract_string(&k)
                         && (key_str == "xesam:url" || key_str == "mpris:trackid")
                         && let Some(val_str) = extract_string(&v).or_else(|| extract_track_id(&v))
-                        && (val_str.contains("spotify:track:")
-                            || val_str.starts_with("https://open.spotify.com/track/"))
+                        && let Some(norm) = normalize_spotify_uri(&val_str)
                     {
-                        spotify_uri = Some(val_str);
+                        spotify_uri = Some(norm);
                         break;
                     }
                 }
@@ -420,24 +435,34 @@ impl MediaController for LinuxMediaController {
     }
 
     async fn load_track(&self, track: &TrackIdentity) -> Result<()> {
-        let conn = Self::get_connection().await?;
-        let target = self.find_target_player(&conn).await?;
+        if let Some(ref raw_uri) = track.spotify_uri {
+            let uri = normalize_spotify_uri(raw_uri).unwrap_or_else(|| raw_uri.clone());
+            let conn = Self::get_connection().await?;
+            let players = Self::list_mpris_players(&conn).await?;
+            let target = players
+                .into_iter()
+                .find(|p| p.to_lowercase().contains("spotify"))
+                .ok_or_else(|| {
+                    SynkroError::MediaControl(
+                        "No Spotify MPRIS player running to load Spotify track".into(),
+                    )
+                })?;
 
-        if let Some(ref uri) = track.spotify_uri {
             let start = Instant::now();
             let dest: BusName<'_> = target.as_str().try_into().map_err(|e| {
                 SynkroError::MediaControl(format!("Invalid bus name {target}: {e}"))
             })?;
 
-            let _ = conn
-                .call_method(
-                    Some(dest),
-                    "/org/mpris/MediaPlayer2",
-                    Some("org.mpris.MediaPlayer2.Player"),
-                    "OpenUri",
-                    &(uri.as_str()),
-                )
-                .await;
+            conn.call_method(
+                Some(dest),
+                "/org/mpris/MediaPlayer2",
+                Some("org.mpris.MediaPlayer2.Player"),
+                "OpenUri",
+                &(uri.as_str()),
+            )
+            .await
+            .map_err(|e| SynkroError::MediaControl(format!("Failed to call OpenUri: {e}")))?;
+            *self.last_player.write().await = Some(target);
             self.record_actuation_time(start.elapsed().as_micros() as u64);
         }
 
@@ -467,8 +492,9 @@ impl MediaController for LinuxMediaController {
         let conn = Self::get_connection().await?;
         let target = self.find_target_player(&conn).await?;
 
-        // In MPRIS specification, SetPosition takes (o: TrackId, x: Position)
-        let mut track_id = "/org/mpris/MediaPlayer2/CurrentTrack".to_string();
+        // In MPRIS specification, SetPosition takes (o: TrackId, x: Position).
+        // Never send a fabricated synthetic TrackId; if mpris:trackid is missing/invalid, fall back to relative Seek(offset).
+        let mut track_id: Option<String> = None;
         if let Ok(val) = Self::get_property_value(&conn, &target, "Metadata").await {
             let unwrapped = unwrap_value(val);
             if let Value::Dict(dict) = unwrapped {
@@ -477,32 +503,48 @@ impl MediaController for LinuxMediaController {
                         && key_str == "mpris:trackid"
                         && let Some(id_str) = extract_track_id(&v)
                     {
-                        track_id = id_str;
+                        track_id = Some(id_str);
                         break;
                     }
                 }
             }
         }
 
-        let obj_path = match ObjectPath::try_from(track_id.as_str()) {
-            Ok(p) => p,
-            Err(_) => ObjectPath::try_from("/org/mpris/MediaPlayer2/CurrentTrack").unwrap(),
-        };
-
         let dest: BusName<'_> = target
             .as_str()
             .try_into()
             .map_err(|e| SynkroError::MediaControl(format!("Invalid bus name {target}: {e}")))?;
 
-        conn.call_method(
-            Some(dest),
-            "/org/mpris/MediaPlayer2",
-            Some("org.mpris.MediaPlayer2.Player"),
-            "SetPosition",
-            &(obj_path, position_us),
-        )
-        .await
-        .map_err(|e| SynkroError::MediaControl(format!("Failed to call SetPosition: {e}")))?;
+        if let Some(id_str) = track_id
+            && let Ok(obj_path) = ObjectPath::try_from(id_str.as_str())
+        {
+            conn.call_method(
+                Some(dest),
+                "/org/mpris/MediaPlayer2",
+                Some("org.mpris.MediaPlayer2.Player"),
+                "SetPosition",
+                &(obj_path, position_us),
+            )
+            .await
+            .map_err(|e| SynkroError::MediaControl(format!("Failed to call SetPosition: {e}")))?;
+        } else {
+            let cur_pos = match Self::get_property_value(&conn, &target, "Position").await {
+                Ok(val) => extract_i64(&val).ok_or_else(|| {
+                    SynkroError::MediaControl("MPRIS Position missing for relative Seek".into())
+                })?,
+                Err(e) => return Err(e),
+            };
+            let offset_us = position_us - cur_pos;
+            conn.call_method(
+                Some(dest),
+                "/org/mpris/MediaPlayer2",
+                Some("org.mpris.MediaPlayer2.Player"),
+                "Seek",
+                &(offset_us,),
+            )
+            .await
+            .map_err(|e| SynkroError::MediaControl(format!("Failed to call Seek: {e}")))?;
+        }
 
         self.record_actuation_time(start.elapsed().as_micros() as u64);
         Ok(())

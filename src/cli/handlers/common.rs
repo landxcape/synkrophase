@@ -32,7 +32,7 @@ pub fn create_media_controller() -> Arc<dyn MediaController> {
     if USE_MOCK_CONTROLLER.load(Ordering::Acquire)
         || std::env::var("SYNKRO_MOCK_CONTROLLER").is_ok()
     {
-        return Arc::new(MockMediaController::new());
+        return Arc::new(MockMediaController::with_live_clock());
     }
 
     #[cfg(target_os = "macos")]
@@ -53,17 +53,17 @@ pub fn create_media_controller() -> Arc<dyn MediaController> {
     }
 }
 
-pub fn resolve_join_target(
+pub fn resolve_join_target_with_clock(
     room_code: &str,
     leader_addr: Option<SocketAddr>,
     leader_id: Option<Uuid>,
-) -> Result<(SocketAddr, Uuid)> {
+) -> Result<(SocketAddr, Uuid, Option<u16>)> {
     if let (Some(addr), Some(id)) = (leader_addr, leader_id) {
-        return Ok((addr, id));
+        return Ok((addr, id, None));
     }
 
     if let Some(addr) = leader_addr {
-        return Ok((addr, leader_id.unwrap_or_else(Uuid::new_v4)));
+        return Ok((addr, leader_id.unwrap_or_else(Uuid::nil), None));
     }
 
     let discovery = Discovery::new()?;
@@ -73,13 +73,22 @@ pub fn resolve_join_target(
     if let Some(info) = found {
         let addr = info.leader_addr;
         let id = leader_id.unwrap_or(info.leader_id);
-        return Ok((addr, id));
+        return Ok((addr, id, info.clock_port));
     }
 
     Err(SynkroError::Network(std::io::Error::new(
         std::io::ErrorKind::NotFound,
         format!("Could not discover room {room_code}"),
     )))
+}
+
+pub fn resolve_join_target(
+    room_code: &str,
+    leader_addr: Option<SocketAddr>,
+    leader_id: Option<Uuid>,
+) -> Result<(SocketAddr, Uuid)> {
+    let (addr, id, _) = resolve_join_target_with_clock(room_code, leader_addr, leader_id)?;
+    Ok((addr, id))
 }
 
 pub async fn send_join_request(
@@ -154,7 +163,12 @@ pub async fn run_heartbeat_loop(
     loop {
         sleep(Duration::from_millis(config.heartbeat_interval_ms)).await;
         if let Some(c) = &clock {
-            session.set_clock_offset(c.residual_offset());
+            let offset = if session.is_leader() {
+                0
+            } else {
+                c.residual_offset()
+            };
+            session.set_clock_offset(offset);
         }
         let envelope = Envelope {
             sender,
@@ -165,14 +179,18 @@ pub async fn run_heartbeat_loop(
         };
         let bytes = serialize(&envelope)?;
 
-        // Send to direct leader target if configured
-        if let Some(leader_addr) = target_leader {
+        let active_leader = if session.is_leader() {
+            None
+        } else {
+            session.leader_socket_addr().or(target_leader)
+        };
+
+        if let Some(leader_addr) = active_leader {
             let _ = socket.send_to(&bytes, leader_addr).await;
         }
 
-        // Broadcast heartbeat to all registered peer addresses
         for addr in session.peer_socket_addrs() {
-            if Some(addr) != target_leader {
+            if Some(addr) != active_leader {
                 let _ = socket.send_to(&bytes, addr).await;
             }
         }
@@ -184,6 +202,7 @@ pub async fn run_role_manager_loop(
     socket: Arc<UdpSocket>,
     sender: Uuid,
     config: SyncConfig,
+    clock: Option<Arc<crate::clock::sync::ClockSync>>,
 ) -> Result<()> {
     loop {
         sleep(Duration::from_millis(config.heartbeat_interval_ms)).await;
@@ -225,6 +244,10 @@ pub async fn run_role_manager_loop(
                 if heir == session.self_id() {
                     // We won the election!
                     session.promote_to_leader();
+                    if let Some(clk) = &clock {
+                        clk.reset_sync();
+                    }
+                    session.set_clock_offset(0);
                     let envelope = Envelope {
                         sender,
                         payload: Message::LeaderElected(heir),
@@ -236,9 +259,72 @@ pub async fn run_role_manager_loop(
                     }
                 } else {
                     // Another peer won the election
-                    session.set_leader_id(heir);
+                    session.recognize_leader(heir);
                 }
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_drift_and_clock_tasks(
+    session: Arc<SessionState>,
+    clock: Arc<crate::clock::sync::ClockSync>,
+    drift_evaluator: Arc<crate::sync::evaluator::DriftEvaluator>,
+    sync_config: &SyncConfig,
+    event_tx: tokio::sync::mpsc::UnboundedSender<crate::tui::AppEvent>,
+) -> Vec<tokio::task::AbortHandle> {
+    let eval_interval = Duration::from_millis(sync_config.sync_eval_interval_ms.max(250));
+    let drift_task = tokio::spawn({
+        let evaluator = Arc::clone(&drift_evaluator);
+        let session = Arc::clone(&session);
+        let notify = evaluator.notify_handle();
+        let tx = event_tx;
+        async move {
+            loop {
+                tokio::select! {
+                    _ = sleep(eval_interval) => {}
+                    _ = notify.notified() => {}
+                }
+                if session.is_leader() {
+                    let _ = tx.send(crate::tui::AppEvent::DriftUpdate(
+                        0,
+                        1,
+                        "Leader (Ref)".to_string(),
+                    ));
+                    continue;
+                }
+                if let Some(anchor) = session.latest_sync_anchor() {
+                    let _ = evaluator.evaluate_and_reconcile(&anchor).await;
+                    let (offset_us, zone, status) = evaluator.latest_drift_snapshot();
+                    let _ = tx.send(crate::tui::AppEvent::DriftUpdate(offset_us, zone, status));
+                }
+            }
+        }
+    });
+
+    let refresh_secs = sync_config.clock_refresh_secs.max(1);
+    let clock_refresh_task = tokio::spawn({
+        let clock = Arc::clone(&clock);
+        let session = Arc::clone(&session);
+        async move {
+            loop {
+                sleep(Duration::from_secs(refresh_secs)).await;
+                if session.is_leader() {
+                    clock.reset_sync();
+                    session.set_clock_offset(0);
+                    continue;
+                }
+                if let Some(leader_addr) = session.leader_socket_addr() {
+                    let target_clock_addr =
+                        SocketAddr::new(leader_addr.ip(), session.leader_clock_port());
+                    if clock.measure_offset(target_clock_addr).await.is_ok() {
+                        session.set_clock_offset(clock.residual_offset());
+                    }
+                }
+            }
+        }
+    });
+
+    vec![drift_task.abort_handle(), clock_refresh_task.abort_handle()]
 }
